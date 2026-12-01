@@ -64,6 +64,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net/http"
 	"os"
@@ -458,7 +459,12 @@ func serve(l *link, timeout time.Duration) int {
 			if req.Media == "" || len(req.Key) == 0 || req.Path == "" {
 				return failed(req.ID, "usage", "download needs media, key and path")
 			}
-			data, err := l.cli.DownloadMedia(req.Media, req.Key)
+			body, err := l.cli.DownloadMedia(ctx, req.Media, req.Key)
+			if err != nil {
+				return failed(req.ID, "failed", "%v", err)
+			}
+			data, err := io.ReadAll(body)
+			body.Close()
 			if err != nil {
 				return failed(req.ID, "failed", "%v", err)
 			}
@@ -510,7 +516,7 @@ func serve(l *link, timeout time.Duration) int {
 				if mime == "" {
 					mime = http.DetectContentType(data)
 				}
-				if media, err = l.cli.UploadMedia(data, name, mime); err != nil {
+				if media, err = l.cli.UploadMedia(ctx, data, name, mime); err != nil {
 					return failed(req.ID, "failed", "upload: %v", err)
 				}
 			}

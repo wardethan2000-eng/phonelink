@@ -116,7 +116,7 @@ func pair(session, browser string) int {
 	}
 	got := make(chan started, 1)
 	go func() {
-		e, ps, err := l.cli.StartGaiaPairing(ctx)
+		e, ps, err := l.cli.StartGaiaPairing(ctx, ctx)
 		got <- started{e, ps, err}
 	}()
 	var st started
