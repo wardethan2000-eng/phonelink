@@ -1643,8 +1643,14 @@ impl Messages {
         let primary = self.index.primary_for(thread_id);
         let active = self.active == Some(primary);
         let mut out = vec![Effect::RefreshList];
+        let merged = !self.index.secondary_threads(primary).is_empty();
         if let Some(conv) = self.index.get_mut(primary) {
-            if c.last_ts_ms >= conv.last_date && !c.preview.is_empty() {
+            // Google's word on its own chat also wins over a newer preview that
+            // no message here backs: a stray update once put another chat's text
+            // on this row, and the newer-only rule kept it there for good.
+            let newest = conv.messages.iter().map(|m| m.date).max().unwrap_or(0);
+            let unbacked = !merged && newest <= c.last_ts_ms + 1000;
+            if (c.last_ts_ms >= conv.last_date || unbacked) && !c.preview.is_empty() {
                 conv.last_date = c.last_ts_ms;
                 conv.last_message = c.preview.clone();
             }
@@ -3154,6 +3160,26 @@ mod tests {
                 let uid = self.store.gm_local_id("msg", &m.msg);
                 self.m.gm_message(m, tid, uid, &self.store, &mut self.hidden, 0.0)
             }
+        }
+
+        #[test]
+        fn a_stray_newer_preview_gives_way_to_googles_own() {
+            let mut p = panel();
+            p.msg(&gmsg("a", "m1", false, 1000));
+            let mut stray = chat("a", &["+13165551111"], false, 9000);
+            stray.preview = "another chat's text".into();
+            p.chat(&stray);
+            assert_eq!(p.visible()[0].last_message, "another chat's text");
+            // Reconnecting lists the chat as it is: the stray one goes.
+            let mut real = chat("a", &["+13165551111"], false, 1000);
+            real.preview = "text m1".into();
+            p.chat(&real);
+            assert_eq!((p.visible()[0].last_message.as_str(), p.visible()[0].last_date), ("text m1", 1000));
+            // A message newer than Google's word still keeps its preview.
+            p.msg(&gmsg("a", "m2", true, 5000));
+            let before = p.visible()[0].last_message.clone();
+            p.chat(&real);
+            assert_eq!(p.visible()[0].last_message, before);
         }
 
         #[test]
