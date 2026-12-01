@@ -502,7 +502,7 @@ func blockTries(conv, phone string, a gmproto.ConversationActionStatus) []*gmpro
 			Action:         a,
 			ConversationID: conv,
 			Data: &gmproto.UpdateConversationRequest_DeleteData{
-				DeleteData: &gmproto.DeleteConversationData{ConversationID: conv, Phone: phone},
+				DeleteData: &gmproto.DeleteConversationData{ConversationID: conv, Phone: &phone},
 			},
 		}
 		if action5 {

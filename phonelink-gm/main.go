@@ -44,6 +44,7 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+	"go.mau.fi/util/exhttp"
 )
 
 type chatResult struct {
@@ -306,7 +307,8 @@ func newLink(auth *libgm.AuthData, session string) *link {
 		ready:   make(chan []*gmproto.Conversation, 1),
 		fatal:   make(chan error, 1),
 	}
-	l.cli = libgm.NewClient(auth, nil, l.logger)
+	// The 2-minute timeout the library used before it took settings (v0.2611).
+	l.cli = libgm.NewClient(auth, nil, l.logger, exhttp.SensibleClientSettings.WithGlobalTimeout(2*time.Minute))
 	l.cli.SetPingInterval(phonePingInterval)
 	var once sync.Once
 	l.cli.SetEventHandler(func(evt any) {
@@ -349,7 +351,8 @@ func (l *link) die(err error) {
 // connect opens the long poll the way gmcli does, then makes this the
 // active session so the phone answers requests.
 func (l *link) connect(ctx context.Context) error {
-	if err := l.cli.Connect(); err != nil {
+	// Not ctx: it ends with the connect timeout, and the long poll would end with it.
+	if err := l.cli.Connect(context.Background()); err != nil {
 		return fmt.Errorf("connect: %w", err)
 	}
 	for !l.cli.IsConnected() {
@@ -373,7 +376,7 @@ func (l *link) listAll(ctx context.Context) ([]*gmproto.Conversation, error) {
 	for _, folder := range []gmproto.ListConversationsRequest_Folder{
 		gmproto.ListConversationsRequest_INBOX, gmproto.ListConversationsRequest_ARCHIVE,
 	} {
-		resp, err := l.cli.ListConversations(ctx, 1000, folder)
+		resp, err := l.cli.ListConversations(ctx, &gmproto.ListConversationsRequest{Count: 1000, Folder: folder})
 		if err != nil {
 			return nil, fmt.Errorf("list conversations: %w", err)
 		}
