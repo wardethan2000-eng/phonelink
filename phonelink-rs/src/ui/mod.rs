@@ -137,7 +137,10 @@ button.settings-open { background-color: alpha(currentColor, 0.1); }
 .conversation-avatar, .conversation-avatar-photo { min-width: 46px; min-height: 46px; }
 .conversation-avatar { font-size: 18px; }
 /* The message box: in em, so it grows with the message zoom. */
-.compose-entry { min-height: 2.3em; padding: 0 0.75em; border-radius: 1.15em; }
+.compose-entry { min-height: 1.4em; padding: 0.4em 0.75em; border-radius: 1.15em; background-color: alpha(currentColor, 0.1); box-shadow: inset 0 0 0 2px transparent; transition: box-shadow 200ms cubic-bezier(0.25, 0.46, 0.45, 0.94); }
+.compose-entry:focus-within { box-shadow: inset 0 0 0 2px alpha(@accent_color, 0.5); }
+.compose-text, .compose-text text { background-color: transparent; color: inherit; padding: 0; }
+.compose-placeholder { opacity: 0.55; }
 .compose-button { min-width: 40px; min-height: 40px; padding: 0; border-radius: 20px; }
 .compose-button image { -gtk-icon-size: 20px; }
 /* Bubbles in em: they keep their shape when the text is zoomed. */

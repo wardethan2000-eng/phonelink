@@ -1066,7 +1066,9 @@ pub struct ThreadView {
     address: gtk::Label,
     scroll: gtk::ScrolledWindow,
     messages_box: gtk::Box,
-    pub entry: gtk::Entry,
+    pub entry: gtk::TextView,
+    entry_scroll: gtk::ScrolledWindow,
+    placeholder: gtk::Label,
     pub send_button: gtk::Button,
     /// The files waiting to go with the next send, as tiles.
     preview_bar: gtk::ScrolledWindow,
@@ -1266,17 +1268,66 @@ impl ThreadView {
         let attach_button = gtk::Button::from_icon_name("mail-attachment-symbolic");
         attach_button.add_css_class("flat");
         attach_button.add_css_class("compose-button");
+        attach_button.set_valign(gtk::Align::End);
         attach_button.set_tooltip_text(Some("Add pictures or files"));
         compose.append(&attach_button);
-        let entry = gtk::Entry::new();
-        // Its text follows the message zoom, like the bubbles.
-        entry.add_css_class("compose-entry");
-        entry.set_placeholder_text(Some("Type a message…  (Ctrl+V pastes a picture)"));
+        let entry = gtk::TextView::new();
+        entry.add_css_class("compose-text");
+        entry.set_wrap_mode(gtk::WrapMode::WordChar);
+        entry.set_accepts_tab(false);
         entry.set_hexpand(true);
-        compose.append(&entry);
+        entry.update_property(&[gtk::accessible::Property::Label("Type a message")]);
+        let entry_scroll = gtk::ScrolledWindow::new();
+        // Start with Never so 1..N lines grow cleanly line-by-line with zero
+        // forced scrollbar height and zero unexpected top scrolling; switch to
+        // Automatic only once the text actually overflows max_content_height.
+        entry_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Never);
+        entry_scroll.set_propagate_natural_height(true);
+        entry_scroll.set_min_content_height(0);
+        entry_scroll.set_max_content_height(compose_max_height(1.0));
+        entry_scroll.set_hexpand(true);
+        entry_scroll.set_valign(gtk::Align::Center);
+        entry_scroll.set_child(Some(&entry));
+        {
+            let sw = entry_scroll.clone();
+            let adj = entry_scroll.vadjustment();
+            adj.connect_changed(move |adj| {
+                sync_compose_scroll_policy(&sw, adj);
+            });
+            let sw = entry_scroll.clone();
+            adj.connect_value_changed(move |adj| {
+                let max_h = f64::from(sw.max_content_height());
+                if (max_h <= 0.0 || adj.upper() <= max_h + 1.0) && adj.value() != 0.0 {
+                    adj.set_value(0.0);
+                }
+            });
+        }
+        let placeholder = gtk::Label::new(Some("Type a message…  (Ctrl+V pastes a picture)"));
+        placeholder.add_css_class("compose-placeholder");
+        placeholder.set_halign(gtk::Align::Fill);
+        placeholder.set_valign(gtk::Align::Center);
+        placeholder.set_xalign(0.0);
+        placeholder.set_ellipsize(pango::EllipsizeMode::End);
+        placeholder.set_can_target(false);
+        let entry_overlay = gtk::Overlay::new();
+        // Its text follows the message zoom, like the bubbles.
+        entry_overlay.add_css_class("compose-entry");
+        entry_overlay.set_hexpand(true);
+        entry_overlay.set_child(Some(&entry_scroll));
+        entry_overlay.add_overlay(&placeholder);
+        let click_focus = gtk::GestureClick::new();
+        let tv = entry.clone();
+        click_focus.connect_pressed(move |_, _, _, _| {
+            if !tv.has_focus() {
+                tv.grab_focus();
+            }
+        });
+        entry_overlay.add_controller(click_focus);
+        compose.append(&entry_overlay);
         let send_button = gtk::Button::from_icon_name(&super::icons::send_icon());
         send_button.add_css_class("suggested-action");
         send_button.add_css_class("compose-button");
+        send_button.set_valign(gtk::Align::End);
         send_button.set_tooltip_text(Some("Send"));
         compose.append(&send_button);
         thread_box.append(&compose);
@@ -1289,6 +1340,8 @@ impl ThreadView {
             scroll: scroll.clone(),
             messages_box,
             entry: entry.clone(),
+            entry_scroll: entry_scroll.clone(),
+            placeholder: placeholder.clone(),
             send_button: send_button.clone(),
             preview_bar,
             pending_box,
@@ -1403,12 +1456,6 @@ impl ThreadView {
         });
 
         let weak = Rc::downgrade(&this);
-        entry.connect_activate(move |_| {
-            if let Some(this) = weak.upgrade() {
-                this.send();
-            }
-        });
-        let weak = Rc::downgrade(&this);
         send_button.connect_clicked(move |_| {
             if let Some(this) = weak.upgrade() {
                 this.send();
@@ -1421,45 +1468,58 @@ impl ThreadView {
                 this.entry.grab_focus();
             }
         });
-        // Typing tells the phone (RCS chats show "… is typing").
+        // Typing tells the phone (RCS chats show "… is typing"), and the
+        // placeholder stays hidden whenever there is any text.
+        let buffer = entry.buffer();
         let weak = Rc::downgrade(&this);
-        entry.connect_changed(move |e| {
+        buffer.connect_changed(move |buf| {
             let Some(this) = weak.upgrade() else { return };
+            this.placeholder.set_visible(buf.char_count() == 0);
             let tid = this.state.borrow().thread_id;
             let f = this.on_typing.borrow().clone();
             if this.restoring.get() {
                 return;
             }
-            if let (Some(tid), Some(f), false) = (tid, f, e.text().trim().is_empty()) {
+            let text = buf.text(&buf.start_iter(), &buf.end_iter(), false);
+            if let (Some(tid), Some(f), false) = (tid, f, text.trim().is_empty()) {
                 f(tid);
             }
         });
         // Capitals at the start of a sentence and for "I", as typed.
-        if let Some(text) = entry.delegate() {
-            let weak = Rc::downgrade(&this);
-            text.connect_insert_text(move |ed, typed, pos| {
-                if let Some(this) = weak.upgrade() {
-                    this.autocap_typed(ed, typed, *pos);
-                }
-            });
-            let weak = Rc::downgrade(&this);
-            text.connect_delete_text(move |_, _, _| {
-                if let Some(this) = weak.upgrade()
-                    && !this.autocap_busy.get()
-                {
-                    this.autocap_last.take();
-                }
-            });
-        }
-        // Ctrl+V / Shift+Insert with a picture on the clipboard attaches it.
+        let weak = Rc::downgrade(&this);
+        buffer.connect_insert_text(move |buf, iter, typed| {
+            if let Some(this) = weak.upgrade() {
+                this.autocap_typed(buf, typed, iter.offset());
+            }
+        });
+        let weak = Rc::downgrade(&this);
+        buffer.connect_delete_range(move |_, _, _| {
+            if let Some(this) = weak.upgrade()
+                && !this.autocap_busy.get()
+            {
+                this.autocap_last.take();
+            }
+        });
+        // Enter sends, Shift+Enter inserts a visible line break, Ctrl+V /
+        // Shift+Insert with a picture on the clipboard attaches it.
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = Rc::downgrade(&this);
         keys.connect_key_pressed(move |_, key, _, state| {
-            let paste = (state.contains(gdk::ModifierType::CONTROL_MASK) && matches!(key, gdk::Key::v | gdk::Key::V))
-                || (state.contains(gdk::ModifierType::SHIFT_MASK) && key == gdk::Key::Insert);
+            let mods = state & gtk::accelerator_get_default_mod_mask();
+            let enter = matches!(key, gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::ISO_Enter);
+            let paste = (mods.contains(gdk::ModifierType::CONTROL_MASK) && matches!(key, gdk::Key::v | gdk::Key::V))
+                || (mods.contains(gdk::ModifierType::SHIFT_MASK) && key == gdk::Key::Insert);
             match (paste, weak.upgrade()) {
                 (true, Some(this)) if this.paste_picture() => glib::Propagation::Stop,
+                (false, Some(this)) if enter && mods.is_empty() => {
+                    this.send();
+                    glib::Propagation::Stop
+                }
+                (false, Some(this)) if enter && mods == gdk::ModifierType::SHIFT_MASK => {
+                    this.insert_newline();
+                    glib::Propagation::Stop
+                }
                 (false, Some(this)) if key == gdk::Key::Escape && this.state.borrow().replying.is_some() => {
                     this.clear_reply();
                     glib::Propagation::Stop
@@ -1467,8 +1527,7 @@ impl ThreadView {
                 // Ctrl+Z right after an automatic capital takes it back.
                 (false, Some(this))
                     if matches!(key, gdk::Key::z | gdk::Key::Z)
-                        && state.contains(gdk::ModifierType::CONTROL_MASK)
-                        && !state.contains(gdk::ModifierType::SHIFT_MASK)
+                        && mods == gdk::ModifierType::CONTROL_MASK
                         && this.undo_autocap() =>
                 {
                     glib::Propagation::Stop
@@ -1619,6 +1678,8 @@ impl ThreadView {
             self.font_provider.load_from_data(&format!(
                 ".message-bubble-sent, .message-bubble-received, .compose-entry {{ font-size: {pct}%; }}"
             ));
+            self.entry_scroll.set_max_content_height(compose_max_height(scale));
+            sync_compose_scroll_policy(&self.entry_scroll, &self.entry_scroll.vadjustment());
         }
         if persist && let Some(f) = self.on_zoom.borrow().as_ref() {
             f(self.font_scale.get());
@@ -1747,11 +1808,46 @@ impl ThreadView {
         }
     }
 
+    fn compose_text(&self) -> String {
+        let buf = self.entry.buffer();
+        buf.text(&buf.start_iter(), &buf.end_iter(), false).to_string()
+    }
+
+    fn set_compose_text(&self, text: &str) {
+        self.entry.buffer().set_text(text);
+    }
+
+    fn move_cursor_to_end(&self) {
+        let buf = self.entry.buffer();
+        let end = buf.end_iter();
+        buf.place_cursor(&end);
+    }
+
+    fn insert_newline(&self) {
+        let buf = self.entry.buffer();
+        buf.begin_user_action();
+        buf.delete_selection(true, true);
+        buf.insert_interactive_at_cursor("\n", true);
+        buf.end_user_action();
+        let tv = self.entry.clone();
+        let sw = self.entry_scroll.clone();
+        glib::idle_add_local_once(move || {
+            let adj = sw.vadjustment();
+            sync_compose_scroll_policy(&sw, &adj);
+            if sw.vscrollbar_policy() == gtk::PolicyType::Automatic {
+                let buf = tv.buffer();
+                tv.scroll_mark_onscreen(&buf.get_insert());
+            } else if adj.value() != 0.0 {
+                adj.set_value(0.0);
+            }
+        });
+    }
+
     fn send(&self) {
         let Some(tid) = self.state.borrow().thread_id else {
             return;
         };
-        let text = self.entry.text().trim().to_string();
+        let text = self.compose_text().trim().to_string();
         let files = self.pending.borrow().clone();
         if text.is_empty() && files.is_empty() {
             return;
@@ -1759,7 +1855,10 @@ impl ThreadView {
         let reply_to = self.state.borrow().replying.clone();
         let taken = self.on_send.borrow().as_ref().is_some_and(|f| f(tid, &text, &files, reply_to.as_deref()));
         if taken {
-            self.entry.set_text("");
+            self.restoring.set(true);
+            self.set_compose_text("");
+            self.restoring.set(false);
+            self.autocap_last.take();
             self.clear_reply();
             self.clear_pending(false);
             for path in files {
@@ -2014,7 +2113,7 @@ impl ThreadView {
     /// One character was typed at `pos`: queue its capital (or the lone
     /// "i" before it). The change goes in right after the insert, before the
     /// next frame is drawn.
-    fn autocap_typed(self: &Rc<Self>, ed: &gtk::Editable, typed: &str, pos: i32) {
+    fn autocap_typed(self: &Rc<Self>, buf: &gtk::TextBuffer, typed: &str, pos: i32) {
         use crate::core::autocap::{Autocap, autocap, ends_word};
         if self.autocap_busy.get() {
             return;
@@ -2030,7 +2129,7 @@ impl ThreadView {
         let Some(rules) = self.autocap_on.borrow().as_ref().map(|f| f()) else {
             return;
         };
-        let before = ed.chars(0, pos);
+        let before = buf.text(&buf.start_iter(), &buf.iter_at_offset(pos), false);
         // (where, what is there now, what it becomes)
         let change: Option<(i32, String, String)> = match autocap(&before, c).filter(|fix| rules.allows(fix)) {
             // The letter goes in after this signal: capitalize it then.
@@ -2044,10 +2143,10 @@ impl ThreadView {
         };
         let Some((at, from, to)) = change else { return };
         let weak = Rc::downgrade(self);
-        let ed = ed.clone();
+        let buf = buf.clone();
         glib::idle_add_local_full(glib::Priority::HIGH, move || {
             if let Some(this) = weak.upgrade()
-                && this.replace_text(&ed, at, &from, &to)
+                && this.replace_text(&buf, at, &from, &to)
             {
                 *this.autocap_last.borrow_mut() = Some((at, to.clone(), from.clone()));
             }
@@ -2058,25 +2157,35 @@ impl ThreadView {
     /// Put back what was typed if the last thing that happened was an
     /// automatic capital. Whether it did.
     fn undo_autocap(&self) -> bool {
-        let (Some((at, made, typed)), Some(ed)) = (self.autocap_last.take(), self.entry.delegate()) else {
+        let Some((at, made, typed)) = self.autocap_last.take() else {
             return false;
         };
-        self.replace_text(&ed, at, &made, &typed)
+        self.replace_text(&self.entry.buffer(), at, &made, &typed)
     }
 
     /// Swap `from` (still there at `at`) for `to`, the cursor kept. Whether
     /// it did.
-    fn replace_text(&self, ed: &gtk::Editable, at: i32, from: &str, to: &str) -> bool {
+    fn replace_text(&self, buf: &gtk::TextBuffer, at: i32, from: &str, to: &str) -> bool {
         let len = from.chars().count() as i32;
-        if ed.chars(at, at + len) != from {
+        if at < 0 || at + len > buf.char_count() {
             return false;
         }
-        let cursor = ed.position();
+        let mut start = buf.iter_at_offset(at);
+        let mut end = buf.iter_at_offset(at + len);
+        if buf.text(&start, &end, false) != from {
+            return false;
+        }
+        let cursor = buf.iter_at_mark(&buf.get_insert()).offset();
         self.autocap_busy.set(true);
-        ed.delete_text(at, at + len);
-        let mut p = at;
-        ed.insert_text(to, &mut p);
-        ed.set_position(cursor);
+        buf.begin_user_action();
+        buf.delete(&mut start, &mut end);
+        let mut p = buf.iter_at_offset(at);
+        buf.insert(&mut p, to);
+        buf.end_user_action();
+        let delta = to.chars().count() as i32 - len;
+        let next_cursor = if cursor >= at + len { cursor + delta } else { cursor };
+        let cur_iter = buf.iter_at_offset(next_cursor.clamp(0, buf.char_count()));
+        buf.place_cursor(&cur_iter);
         self.autocap_busy.set(false);
         true
     }
@@ -2090,8 +2199,8 @@ impl ThreadView {
                 && this.state.borrow().thread_id.is_some()
                 && this.widget.visible_child_name().as_deref() == Some("thread")
             {
-                this.entry.grab_focus_without_selecting();
-                this.entry.set_position(-1);
+                this.entry.grab_focus();
+                this.move_cursor_to_end();
             }
         });
     }
@@ -2107,7 +2216,7 @@ impl ThreadView {
     /// Keep what is typed (and attached) in chat `tid` for when it opens
     /// again, and empty the compose bar.
     fn stash_draft(&self, tid: i64) {
-        let text = self.entry.text().to_string();
+        let text = self.compose_text();
         let files = self.pending.borrow().clone();
         let mut drafts = self.drafts.borrow_mut();
         if text.trim().is_empty() && files.is_empty() {
@@ -2117,8 +2226,9 @@ impl ThreadView {
         }
         drop(drafts);
         self.restoring.set(true);
-        self.entry.set_text("");
+        self.set_compose_text("");
         self.restoring.set(false);
+        self.autocap_last.take();
         self.clear_pending(false);
     }
 
@@ -2128,9 +2238,9 @@ impl ThreadView {
             return;
         };
         self.restoring.set(true);
-        self.entry.set_text(&draft.text);
+        self.set_compose_text(&draft.text);
         self.restoring.set(false);
-        self.entry.set_position(-1);
+        self.move_cursor_to_end();
         for path in draft.files.into_iter().filter(|p| p.is_file()) {
             self.add_pending(path);
         }
@@ -2849,6 +2959,27 @@ fn file_icon(mime: &str) -> &'static str {
         _ if mime == "application/pdf" => "x-office-document-symbolic",
         _ if mime.starts_with("text/") => "text-x-generic-symbolic",
         _ => "mail-attachment-symbolic",
+    }
+}
+
+/// Max height (px) of the compose box before it scrolls (~6 lines), scaled
+/// with both the UI scale and message zoom.
+fn compose_max_height(font_scale: f64) -> i32 {
+    (f64::from(super::scale::px(160)) * font_scale).round() as i32
+}
+
+/// Keep the compose scroll container at `Never` while all lines fit (so it
+/// starts at 1-line height and never clips line 1 on Shift+Enter), and switch
+/// to `Automatic` once content exceeds `max_content_height`.
+fn sync_compose_scroll_policy(sw: &gtk::ScrolledWindow, adj: &gtk::Adjustment) {
+    let max_h = f64::from(sw.max_content_height());
+    let overflow = max_h > 0.0 && adj.upper() > max_h + 1.0;
+    let target = if overflow { gtk::PolicyType::Automatic } else { gtk::PolicyType::Never };
+    if sw.vscrollbar_policy() != target {
+        sw.set_vscrollbar_policy(target);
+    }
+    if !overflow && adj.value() != 0.0 {
+        adj.set_value(0.0);
     }
 }
 
