@@ -147,6 +147,8 @@ button.settings-open { background-color: alpha(currentColor, 0.1); }
 /* Bubbles in em: they keep their shape when the text is zoomed. */
 .message-bubble-sent { padding: 0.45em 0.85em; border-radius: 1.15em 1.15em 0.3em 1.15em; }
 .message-bubble-received { padding: 0.45em 0.85em; border-radius: 1.15em 1.15em 1.15em 0.3em; }
+/* Message text can be drag-selected to copy, but never draws a typing caret. */
+label.message-zoomable { caret-color: transparent; -gtk-secondary-caret-color: transparent; }
 /* The calls button: a count of missed calls on the icon's corner; green
    with the caller's name while the phone rings. */
 .calls-badge { min-width: 15px; min-height: 15px; padding: 0 3px; margin: -5px -7px 0 0; border-radius: 8px; background-color: @error_bg_color; color: @error_fg_color; font-size: 10px; font-weight: bold; }

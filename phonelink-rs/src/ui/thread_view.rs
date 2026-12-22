@@ -471,13 +471,30 @@ impl Bubble {
         });
         frame.add_controller(hold);
         if !has_links {
-            // Tap a bubble to show or hide its time.
+            // Tap a bubble to show or hide its time (plain click only, not a
+            // drag-selection); also release label focus so clicking a bubble
+            // never behaves like an editable text box.
             let click = gtk::GestureClick::new();
-            let weak = Rc::downgrade(&bubble);
-            click.connect_pressed(move |_, _, _, _| {
-                if let Some(b) = weak.upgrade() {
-                    b.set_timestamp_visible(!b.revealer.reveals_child());
+            click.set_button(gdk::BUTTON_PRIMARY);
+            click.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let (weak, at) = (Rc::downgrade(&bubble), frame.clone());
+            click.connect_released(move |_, n_press, x, y| {
+                if n_press != 1 || on_file_chip(&at, x, y) {
+                    return;
                 }
+                let weak = weak.clone();
+                glib::idle_add_local_once(move || {
+                    let Some(b) = weak.upgrade() else { return };
+                    let has_selection = b.body.as_ref().is_some_and(|l| l.selection_bounds().is_some());
+                    if !has_selection {
+                        b.set_timestamp_visible(!b.revealer.reveals_child());
+                        if b.body.as_ref().is_some_and(|l| l.has_focus())
+                            && let Some(root) = b.widget.root()
+                        {
+                            gtk::prelude::RootExt::set_focus(&root, gtk::Widget::NONE);
+                        }
+                    }
+                });
             });
             frame.add_controller(click);
         }
