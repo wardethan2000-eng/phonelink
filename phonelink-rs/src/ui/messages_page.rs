@@ -233,7 +233,11 @@ impl MessagesPage {
                 let target = download_target.clone();
                 Rc::new(move |uid, emoji| {
                     if let Some(page) = target.borrow().upgrade() {
-                        let effects = page.inner.borrow_mut().m.gm_react(uid, &emoji);
+                        let effects = {
+                            let mut guard = page.inner.borrow_mut();
+                            let i = &mut *guard;
+                            i.m.gm_react(uid, &emoji, &i.store)
+                        };
                         page.run(effects);
                     }
                 })

@@ -9,6 +9,9 @@ use std::cell::{Cell, RefCell};
 
 use gtk::glib;
 
+/// Preferred UI font family when installed; falls back to the desktop font.
+const PREFERRED_FONT: &str = "Roboto";
+
 /// The choices in Settings, as (label, factor); 0 = automatic.
 pub const CHOICES: &[(&str, f64)] =
     &[("Automatic", 0.0), ("100%", 1.0), ("110%", 1.1), ("125%", 1.25), ("150%", 1.5), ("175%", 1.75)];
@@ -165,6 +168,11 @@ fn resizable_icons(settings: &gtk::Settings) {
     log::info!("icons: {name} is fixed-size; using a resizable view of it");
 }
 
+fn has_font_family(wanted: &str) -> bool {
+    use gtk::prelude::*;
+    gtk::Label::new(None).pango_context().list_families().iter().any(|f| f.name().eq_ignore_ascii_case(wanted))
+}
+
 /// Load `css` (the app's stylesheet) at `setting`, replacing an earlier load.
 pub fn apply(setting: f64, css: &str) {
     let Some(settings) = gtk::Settings::default() else { return };
@@ -176,7 +184,8 @@ pub fn apply(setting: f64, css: &str) {
     });
     let f = factor_for(setting, Some(&base));
     FACTOR.with(|c| c.set(f));
-    if let Some((family, size)) = split_font(&base) {
+    if let Some((desktop_family, size)) = split_font(&base) {
+        let family = if has_font_family(PREFERRED_FONT) { PREFERRED_FONT } else { desktop_family.as_str() };
         let scaled = ((size * f) * 10.0).round() / 10.0;
         settings.set_gtk_font_name(Some(&format!("{family} {scaled}")));
     }

@@ -390,8 +390,11 @@ func chatSIM(conv *gmproto.Conversation, sims []*gmproto.SIMCard) (*gmproto.SIMC
 			sim = s
 		}
 	}
-	if outgoing == "" && len(sims) == 1 {
-		sim, outgoing = sims[0], sims[0].GetSIMParticipant().GetID()
+	if sim == nil && len(sims) == 1 {
+		sim = sims[0]
+		if outgoing == "" {
+			outgoing = sim.GetSIMParticipant().GetID()
+		}
 	}
 	return sim, outgoing
 }

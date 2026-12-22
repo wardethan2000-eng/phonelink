@@ -928,8 +928,13 @@ impl Messages {
         // Show cached messages now, then pull the thread (and any phone
         // threads merged into it) so missed texts fill in.
         out.push(Effect::ShowThread(thread_id));
-        if let Some(gm) = self.gm.as_mut() {
-            if gm.fetched.insert(thread_id) {
+        if self.gm.is_some() {
+            // Only mark as fetched once at least one Google conversation id is
+            // known; if the chat was opened while still connecting, `gm_conversation`
+            // will trigger the fetch as soon as the chat arrives.
+            if !self.gm_convs(thread_id).is_empty()
+                && self.gm.as_mut().is_some_and(|gm| gm.fetched.insert(thread_id))
+            {
                 out.push(Effect::GmFetch { thread_id });
             }
             return out;
@@ -1763,6 +1768,9 @@ impl Messages {
         if let Some(conv) = self.index.get(primary) {
             store.upsert_conversation(&dev, conv);
         }
+        if active && self.gm.as_mut().is_some_and(|gm| gm.fetched.insert(primary)) {
+            out.push(Effect::GmFetch { thread_id: primary });
+        }
         out
     }
 
@@ -1821,7 +1829,9 @@ impl Messages {
                 ..rich
             };
             if had.as_ref() != Some(&rich) {
-                changed |= had.is_some_and(|h| h.reactions != rich.reactions || h.reply_to != rich.reply_to);
+                changed |= had.as_ref().is_none_or(|h| {
+                    h.msg != rich.msg || h.reactions != rich.reactions || h.reply_to != rich.reply_to
+                });
                 gm.rich.insert(uid, rich);
             }
         }
@@ -1978,6 +1988,18 @@ impl Messages {
         }
     }
 
+    /// Google conversation id for a message in `primary`, from live state or
+    /// the persisted id map.
+    fn gm_conv_for_msg(&self, primary: i64, msg_thread_id: i64, store: &MessageStore) -> Option<String> {
+        let gm = self.gm.as_ref()?;
+        gm.chats
+            .get(&msg_thread_id)
+            .map(|c| c.conv.clone())
+            .or_else(|| self.gm_convs(primary).into_iter().next())
+            .or_else(|| store.gm_id_for("conv", msg_thread_id))
+            .or_else(|| store.gm_id_for("conv", primary))
+    }
+
     /// Reactions and quotes for the bubbles of thread `primary`, by uid.
     pub fn gm_extras(&self, primary: i64, store: &MessageStore) -> HashMap<i64, super::rcs::Extras> {
         let (Some(gm), Some(conv)) = (&self.gm, self.index.get(primary)) else {
@@ -1987,6 +2009,14 @@ impl Messages {
         let mut out = HashMap::new();
         for m in &conv.messages {
             let Some(r) = gm.rich.get(&m.uid) else {
+                // Cached messages loaded from SQLite before `GmFetch` (or
+                // older than the newest page) already have their Google id
+                // saved in `gm_ids`: allow reacting and replying right away.
+                if let Some(msg_id) = store.gm_id_for("msg", m.uid)
+                    && self.gm_conv_for_msg(primary, m.thread_id, store).is_some()
+                {
+                    out.insert(m.uid, super::rcs::Extras { msg_id, reactions: Vec::new(), quote: None });
+                }
                 continue;
             };
             let quote = (!r.reply_to.is_empty()).then(|| {
@@ -2019,10 +2049,20 @@ impl Messages {
     }
 
     /// The user picked `emoji` on bubble `uid`: show it at once and ask the phone.
-    pub fn gm_react(&mut self, uid: i64, emoji: &str) -> Vec<Effect> {
+    pub fn gm_react(&mut self, uid: i64, emoji: &str, store: &MessageStore) -> Vec<Effect> {
         let Some(primary) = self.active else {
             return Vec::new();
         };
+        let needs_seed = self.gm.as_ref().is_some_and(|gm| !gm.rich.contains_key(&uid));
+        if needs_seed
+            && let Some(msg_id) = store.gm_id_for("msg", uid)
+            && let Some(msg_tid) =
+                self.index.get(primary).and_then(|c| c.messages.iter().find(|m| m.uid == uid)).map(|m| m.thread_id)
+            && let Some(conv_id) = self.gm_conv_for_msg(primary, msg_tid, store)
+            && let Some(gm) = self.gm.as_mut()
+        {
+            gm.rich.insert(uid, Rich { conv: conv_id, msg: msg_id, ..Default::default() });
+        }
         let Some(r) = self.gm.as_mut().and_then(|gm| gm.rich.get_mut(&uid)).filter(|r| !r.msg.is_empty()) else {
             return Vec::new();
         };
@@ -3485,7 +3525,7 @@ mod tests {
             assert_eq!((quote.text.as_str(), quote.uid), ("dinner?", Some(u1)));
             assert!(ex[&u2].reactions.is_empty());
             // My reaction shows at once and goes to the phone.
-            let fx = p.m.gm_react(u1, "😂");
+            let fx = p.m.gm_react(u1, "😂", &p.store);
             assert_eq!(
                 fx,
                 vec![
@@ -3515,6 +3555,45 @@ mod tests {
                 p.m.gm_react_failed(tid),
                 vec![Effect::Toast(TOAST_GM_REACT_FAILED), Effect::GmFetch { thread_id: tid }]
             );
+        }
+
+        #[test]
+        fn cached_messages_can_react_and_fetch_redraws_extras() {
+            let mut p = panel();
+            p.chat(&chat("a", &["+13165551111"], false, 2000));
+            let tid = p.store.gm_local_id("conv", "a");
+            let q = gmsg("a", "1", false, 1000);
+            p.msg(&q);
+            let u1 = p.store.gm_local_id("msg", "1");
+
+            // Simulate a restart: load cached conversations from SQLite while
+            // gm.rich and gm.chats are still empty.
+            let mut m2 = Messages::new();
+            m2.reset_for_device(Some("gm:3165550000"), true);
+            m2.load_cached(&p.store);
+            // Opening the chat before gm_conversation arrives must NOT mark it
+            // permanently fetched, AND cached messages already expose their id.
+            let e = m2.select(tid, &p.store, 0.0);
+            assert!(!e.contains(&Effect::GmFetch { thread_id: tid }));
+            assert_eq!(m2.gm_extras(tid, &p.store)[&u1].msg_id, "1");
+            // Reacting to a cached message works immediately via store ids.
+            let fx = m2.gm_react(u1, "👍", &p.store);
+            assert!(matches!(&fx[0], Effect::GmReact { conv, msg, emoji, .. } if conv == "a" && msg == "1" && emoji == "👍"));
+
+            // Once gm_conversation lands, the open chat triggers GmFetch.
+            let ce = m2.gm_conversation(&chat("a", &["+13165551111"], false, 2000), tid, &p.store, &mut p.hidden);
+            assert!(ce.contains(&Effect::GmFetch { thread_id: tid }));
+            // And when a fetched message arrives with fresh rich metadata (e.g.
+            // reactions on an already-shown message), it emits Redraw.
+            let mut m3 = Messages::new();
+            m3.reset_for_device(Some("gm:3165550000"), true);
+            m3.load_cached(&p.store);
+            m3.gm_conversation(&chat("a", &["+13165551111"], false, 2000), tid, &p.store, &mut p.hidden);
+            m3.select(tid, &p.store, 0.0);
+            let mut fetched = q.clone();
+            fetched.old = true;
+            let fe = m3.gm_message(&fetched, tid, u1, &p.store, &mut p.hidden, 0.0);
+            assert!(fe.contains(&Effect::Redraw(tid)));
         }
 
         #[test]

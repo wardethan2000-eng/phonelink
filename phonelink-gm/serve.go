@@ -543,6 +543,12 @@ func serve(l *link, timeout time.Duration) int {
 					return failed(req.ID, "inactive", "Google Messages is open in another browser: %v", err)
 				}
 			}
+			// Wait briefly for the phone's SIMs (as send_text does) so reactions
+			// sent right after connect still carry SIMPayload.
+			select {
+			case <-state.simsSeen:
+			case <-time.After(5 * time.Second):
+			}
 			resp, err := l.cli.SendReaction(ctx, reactionRequest(conv, state.getSIMs(), req.Msg, req.Emoji, act))
 			if err != nil {
 				return failed(req.ID, "failed", "%v", err)

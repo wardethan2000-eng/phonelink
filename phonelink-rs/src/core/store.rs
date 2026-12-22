@@ -514,6 +514,24 @@ impl MessageStore {
         self.gm_cache.borrow_mut().insert((kind.to_string(), gm_id.to_string()), local_id);
     }
 
+    /// Reverse lookup: Google Messages' real string id for a local id (skips
+    /// local `pending:` placeholders so unsent messages aren't mistaken for
+    /// confirmed ones).
+    pub fn gm_id_for(&self, kind: &str, local_id: i64) -> Option<String> {
+        self.conn.as_ref().and_then(|c| {
+            c.query_row(
+                "SELECT gm_id FROM gm_ids WHERE kind=? AND local_id=? AND gm_id NOT LIKE 'pending:%' ORDER BY rowid DESC LIMIT 1",
+                params![kind, local_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .unwrap_or_else(|e| {
+                log::warn!("store.gm_id_for failed: {e}");
+                None
+            })
+        })
+    }
+
     pub fn meta(&self, key: &str) -> Option<String> {
         let conn = self.conn.as_ref()?;
         conn.query_row("SELECT value FROM meta WHERE key=?", params![key], |r| r.get::<_, Option<String>>(0))
@@ -1236,5 +1254,14 @@ mod tests {
         let s = MessageStore::in_memory();
         s.save_contact("1", "A");
         assert_eq!(s.load_contacts(), map(&[("1", "A")]));
+    }
+
+    #[test]
+    fn gm_id_for_skips_pending_placeholders() {
+        let s = MessageStore::in_memory();
+        let uid = s.gm_local_id("msg", "pending:tmp_1");
+        assert_eq!(s.gm_id_for("msg", uid), None);
+        s.gm_alias("msg", "real-msg-42", uid);
+        assert_eq!(s.gm_id_for("msg", uid).as_deref(), Some("real-msg-42"));
     }
 }
