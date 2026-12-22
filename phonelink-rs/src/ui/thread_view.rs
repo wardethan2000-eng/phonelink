@@ -417,19 +417,22 @@ impl Bubble {
         time.set_margin_end(if sent { 12 } else { 0 });
         revealer.set_child(Some(&time));
         widget.append(&revealer);
-        // How a text sent from this app left it: always shown (with the time
-        // when that shows, else on its own), so a fallback to SMS is never
-        // hidden.
-        let route_tag = route.map(|r| {
-            let tag = gtk::Label::new(Some(r.label()));
-            tag.set_halign(gtk::Align::End);
-            tag.add_css_class("dim-label");
-            tag.add_css_class("caption");
-            tag.add_css_class("message-timestamp");
-            tag.set_margin_end(12);
-            widget.append(&tag);
-            tag
-        });
+        // Only failed sends keep a permanent status tag under older bubbles;
+        // normal delivery info ("RCS · Delivered", etc.) lives inside the
+        // revealer so it shows on the newest message and whenever a bubble is
+        // clicked.
+        let route_tag = route
+            .filter(|r| matches!(r, SendRoute::Google { delivery: crate::core::gm::Delivery::Failed, .. }))
+            .map(|r| {
+                let tag = gtk::Label::new(Some(r.label()));
+                tag.set_halign(gtk::Align::End);
+                tag.add_css_class("dim-label");
+                tag.add_css_class("caption");
+                tag.add_css_class("message-timestamp");
+                tag.set_margin_end(12);
+                widget.append(&tag);
+                tag
+            });
 
         let body = (!has_links && !msg.body.is_empty()).then_some(body);
         let bubble = Rc::new(Self {
