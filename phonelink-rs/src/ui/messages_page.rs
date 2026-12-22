@@ -16,9 +16,10 @@ use adw::prelude::*;
 use glib::Variant;
 
 use super::conversation_list::{ConversationList, ListEvent};
+use super::forward_dialog::{self, ForwardTarget};
 use super::google_sync::GoogleSync;
 use super::notifications_model::{NoteEvent, NotificationsModel, Props};
-use super::thread_view::{BubbleActions, ThreadView};
+use super::thread_view::{BubbleActions, ForwardItem, ThreadView};
 use crate::core::attachments::full_cache_dir;
 use crate::core::autocap::AutocapRules;
 use crate::core::contacts::load_contact_map;
@@ -77,6 +78,21 @@ fn now() -> f64 {
     START.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
 
+/// What to do after a Google Messages attachment finishes downloading.
+enum AfterDownload {
+    Nothing,
+    Open,
+    Forward { targets: Vec<ForwardTarget>, display_name: String },
+}
+
+/// A KDE Connect file requested specifically so it can be forwarded once it arrives.
+struct PendingKdeForward {
+    unique_identifier: String,
+    file_name: String,
+    display_name: String,
+    targets: Vec<ForwardTarget>,
+}
+
 struct Inner {
     m: Messages,
     store: MessageStore,
@@ -98,10 +114,12 @@ struct Inner {
     full_queue: VecDeque<(i64, String)>,
     /// Requests to the phone in flight (at most FULL_PICTURE_WORKERS).
     full_pumping: usize,
-    /// Google Messages attachments waiting to download (and whether to
-    /// open each once here), and how many are downloading.
-    gm_downloads: VecDeque<(GmDownload, bool)>,
+    /// Google Messages attachments waiting to download (and what to do once
+    /// each lands), and how many are downloading.
+    gm_downloads: VecDeque<(GmDownload, AfterDownload)>,
     gm_downloading: usize,
+    /// KDE Connect attachments requested for forwarding, waiting on `attachmentReceived`.
+    pending_kde_forwards: Vec<PendingKdeForward>,
     /// A full picture arrived: redraw once things settle.
     redraw_pending: Option<glib::SourceId>,
     /// Threads we just asked the daemon to replay (their conversationLoaded
@@ -228,6 +246,14 @@ impl MessagesPage {
                     }
                 })
             },
+            forward: {
+                let target = download_target.clone();
+                Rc::new(move |item| {
+                    if let Some(page) = target.borrow().upgrade() {
+                        page.start_forward(item);
+                    }
+                })
+            },
             allowed: {
                 let target = download_target.clone();
                 Rc::new(move |what| {
@@ -274,6 +300,7 @@ impl MessagesPage {
                 full_pumping: 0,
                 gm_downloads: VecDeque::new(),
                 gm_downloading: 0,
+                pending_kde_forwards: Vec::new(),
                 redraw_pending: None,
                 recent_requests: Default::default(),
                 kde_device: None,
@@ -1129,6 +1156,7 @@ impl MessagesPage {
             i.subs.clear();
             i.queue.clear();
             i.gm_queue.clear();
+            i.pending_kde_forwards.clear();
             if let (Some(c), Some(d)) = (i.client.clone(), i.kde_device_id()) {
                 i.subs = self.subscribe_contact_sources(&c, &d);
             }
@@ -1164,6 +1192,7 @@ impl MessagesPage {
             log::info!("Messages: back to KDE Connect");
             i.store.set_meta("gm_device", "");
             i.gm_queue.clear();
+            i.pending_kde_forwards.clear();
             i.m.reset_for_device(None, false);
             (i.client.clone(), i.kde_device.clone())
         };
@@ -2180,6 +2209,157 @@ impl MessagesPage {
         self.add_toast(adw::Toast::new(text));
     }
 
+    /// Open the Forward picker for a text, image, or file.
+    fn start_forward(self: &Rc<Self>, item: ForwardItem) {
+        let (can_send, chats, contacts) = {
+            let i = self.inner.borrow();
+            let can_send = i.m.can_send();
+            let chats = if can_send { i.m.forward_chats(&*i.settings.borrow()) } else { Vec::new() };
+            let contacts = if can_send { i.m.contact_map.clone() } else { Default::default() };
+            (can_send, chats, contacts)
+        };
+        if !can_send {
+            self.toast(crate::core::messages::TOAST_NOT_CONNECTED);
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let item_for_send = item.clone();
+        forward_dialog::show_forward_dialog(self.parent_window().as_ref(), &item, chats, contacts, move |targets| {
+            if let Some(this) = weak.upgrade() {
+                this.execute_forward(item_for_send.clone(), targets);
+            }
+        });
+    }
+
+    /// Carry out a confirmed forward (sending now, or downloading first when
+    /// forwarding an un-downloaded file).
+    fn execute_forward(self: &Rc<Self>, item: ForwardItem, targets: Vec<ForwardTarget>) {
+        if targets.is_empty() {
+            return;
+        }
+        match item {
+            ForwardItem::Text(text) => {
+                self.send_forward(&text, None, &targets);
+            }
+            ForwardItem::Attachment { attachment, local_path, display_name, .. } => {
+                let ready = crate::core::attachments::existing_full_in(&full_cache_dir(), &attachment)
+                    .or(local_path)
+                    .filter(|p| p.is_file());
+                if let Some(src) = ready {
+                    self.stage_and_send_forward(&src, &display_name, &targets);
+                    return;
+                }
+                if let Some(req) = self.inner.borrow().m.gm_download_for(&attachment.unique_identifier) {
+                    self.toast(&format!("Downloading {display_name} from your phone…"));
+                    self.gm_download(std::iter::once((
+                        req,
+                        AfterDownload::Forward { targets, display_name },
+                    )));
+                    return;
+                }
+                if attachment.part_id != 0 {
+                    self.inner.borrow_mut().pending_kde_forwards.push(PendingKdeForward {
+                        unique_identifier: attachment.unique_identifier.clone(),
+                        file_name: attachment.file_name.clone(),
+                        display_name: display_name.clone(),
+                        targets,
+                    });
+                    self.toast(&format!("Downloading {display_name} from your phone…"));
+                    self.request_attachment(attachment.part_id, attachment.unique_identifier, display_name);
+                    return;
+                }
+                self.toast("Couldn't find that file to forward");
+            }
+        }
+    }
+
+    /// Stage a clean-named private copy of `src`, forward it to `targets`, and
+    /// clean up the temporary copy once the transport has read it.
+    fn stage_and_send_forward(self: &Rc<Self>, src: &std::path::Path, display_name: &str, targets: &[ForwardTarget]) {
+        let staged = match crate::core::private_tmp::stage_file(src, display_name) {
+            Ok(p) => p,
+            Err(e) => {
+                log::warn!("staging forwarded file failed: {e}");
+                self.toast("Couldn't prepare that file to forward");
+                return;
+            }
+        };
+        if self.send_forward("", Some(&staged), targets) {
+            glib::timeout_add_seconds_local_once(120, move || {
+                crate::core::private_tmp::cleanup_staged(&staged);
+            });
+        } else {
+            crate::core::private_tmp::cleanup_staged(&staged);
+        }
+    }
+
+    /// Send forwarded content to one or more targets. Returns whether at least
+    /// one send was accepted.
+    fn send_forward(self: &Rc<Self>, text: &str, file: Option<&std::path::Path>, targets: &[ForwardTarget]) -> bool {
+        let attachments: Vec<String> = file.map(|p| p.to_string_lossy().into_owned()).into_iter().collect();
+        let (effects, sent_count, open_tid) = {
+            let mut i = self.inner.borrow_mut();
+            if !i.m.can_send() {
+                drop(i);
+                self.toast(crate::core::messages::TOAST_NOT_CONNECTED);
+                return false;
+            }
+            let mut effects = Vec::new();
+            let mut sent_count = 0usize;
+            let mut single_tid = None;
+            for target in targets {
+                let (e, tid) = match target {
+                    ForwardTarget::Thread { thread_id, .. } => {
+                        (i.m.forward_to_thread(*thread_id, text, attachments.clone()), Some(*thread_id))
+                    }
+                    ForwardTarget::Address { address, .. } => {
+                        let existing = i.m.find_thread_for_address(address);
+                        (i.m.forward_to_address(address, text, attachments.clone()), existing)
+                    }
+                };
+                if !e.is_empty() && !e.iter().any(|ef| matches!(ef, Effect::Toast(_))) {
+                    sent_count += 1;
+                    if targets.len() == 1 {
+                        single_tid = tid;
+                    }
+                }
+                effects.extend(e);
+            }
+            (effects, sent_count, single_tid)
+        };
+        self.run(effects);
+        if sent_count == 0 {
+            return false;
+        }
+        if targets.len() == 1 {
+            let toast = adw::Toast::new(&format!("Forwarded to {}", targets[0].label()));
+            if let Some(tid) = open_tid {
+                toast.set_button_label(Some("Open"));
+                let weak = Rc::downgrade(self);
+                toast.connect_button_clicked(move |_| {
+                    if let Some(this) = weak.upgrade() {
+                        this.open_thread(tid);
+                    }
+                });
+            }
+            self.add_toast(toast);
+        } else {
+            self.toast(&format!("Forwarded to {sent_count} chats"));
+        }
+        true
+    }
+
+    /// Jump to conversation `tid` (e.g. from the "Open" button on a forward toast).
+    fn open_thread(self: &Rc<Self>, tid: i64) {
+        let effects = {
+            let mut guard = self.inner.borrow_mut();
+            let i = &mut *guard;
+            i.m.select(tid, &i.store, now())
+        };
+        self.run(effects);
+        self.thread.focus_compose();
+    }
+
     /// The compose bar's send. Returns whether it was taken.
     fn send(self: &Rc<Self>, thread_id: i64, text: &str, files: &[std::path::PathBuf], reply_to: Option<&str>) -> bool {
         let attachments: Vec<String> = files.iter().map(|p| p.to_string_lossy().into_owned()).collect();
@@ -2330,7 +2510,7 @@ impl MessagesPage {
                 let uids: std::collections::HashSet<i64> = uids.into_iter().collect();
                 guard.m.take_gm_downloads(thread_id, &uids, &full_cache_dir())
             };
-            self.gm_download(reqs.into_iter().map(|r| (r, false)));
+            self.gm_download(reqs.into_iter().map(|r| (r, AfterDownload::Nothing)));
             return;
         }
         let start = {
@@ -2366,7 +2546,7 @@ impl MessagesPage {
             let req = self.inner.borrow().m.gm_download_for(&unique_identifier);
             if let Some(req) = req {
                 log::info!("downloading {file_name} from Google Messages");
-                self.gm_download(std::iter::once((req, true)));
+                self.gm_download(std::iter::once((req, AfterDownload::Open)));
             }
             return;
         }
@@ -2379,8 +2559,8 @@ impl MessagesPage {
     }
 
     /// Download Google Messages attachments through the helper, a few at
-    /// a time, then show (or open) them.
-    fn gm_download(self: &Rc<Self>, reqs: impl IntoIterator<Item = (GmDownload, bool)>) {
+    /// a time, then show, open, or forward them.
+    fn gm_download(self: &Rc<Self>, reqs: impl IntoIterator<Item = (GmDownload, AfterDownload)>) {
         const WORKERS: usize = 3;
         self.inner.borrow_mut().gm_downloads.extend(reqs);
         loop {
@@ -2401,14 +2581,21 @@ impl MessagesPage {
         }
     }
 
-    fn gm_download_one(self: &Rc<Self>, (req, open): (GmDownload, bool)) -> bool {
+    fn gm_download_one(self: &Rc<Self>, (req, after): (GmDownload, AfterDownload)) -> bool {
+        let notify_fail = matches!(after, AfterDownload::Open | AfterDownload::Forward { .. });
         let Some(gm) = self.gm.borrow().clone() else {
+            if notify_fail {
+                self.toast(TOAST_GM_DOWNLOAD_FAILED);
+            }
             return false;
         };
         let dir = match crate::core::private_tmp::dir(Some("gm_downloads")) {
             Ok(d) => d,
             Err(e) => {
                 log::warn!("download folder: {e}");
+                if notify_fail {
+                    self.toast(TOAST_GM_DOWNLOAD_FAILED);
+                }
                 return false;
             }
         };
@@ -2429,18 +2616,25 @@ impl MessagesPage {
                     None
                 };
                 let _ = std::fs::remove_file(&tmp);
-                match done {
-                    Some((tid, dest)) => {
-                        if open {
-                            let uri = gio::File::for_path(&dest).uri();
-                            if let Err(e) = gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE) {
-                                log::warn!("open attachment: {e}");
-                            }
+                match (done, after) {
+                    (Some((tid, dest)), AfterDownload::Open) => {
+                        let uri = gio::File::for_path(&dest).uri();
+                        if let Err(e) = gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE) {
+                            log::warn!("open attachment: {e}");
                         }
                         this.pictures_arrived(tid);
                     }
-                    None if open => this.toast(TOAST_GM_DOWNLOAD_FAILED),
-                    None => {}
+                    (Some((tid, dest)), AfterDownload::Forward { targets, display_name }) => {
+                        this.stage_and_send_forward(&dest, &display_name, &targets);
+                        this.pictures_arrived(tid);
+                    }
+                    (Some((tid, _)), AfterDownload::Nothing) => {
+                        this.pictures_arrived(tid);
+                    }
+                    (None, AfterDownload::Open | AfterDownload::Forward { .. }) => {
+                        this.toast(TOAST_GM_DOWNLOAD_FAILED);
+                    }
+                    (None, AfterDownload::Nothing) => {}
                 }
                 this.gm_download(std::iter::empty());
             },
@@ -2448,10 +2642,30 @@ impl MessagesPage {
     }
 
     fn attachment_received(self: &Rc<Self>, file_path: &str, file_name: &str) {
+        let pending_forwards: Vec<PendingKdeForward> = {
+            let mut i = self.inner.borrow_mut();
+            let mut matched = Vec::new();
+            let mut keep = Vec::new();
+            for p in i.pending_kde_forwards.drain(..) {
+                if !file_name.is_empty() && (p.unique_identifier == file_name || p.file_name == file_name) {
+                    matched.push(p);
+                } else {
+                    keep.push(p);
+                }
+            }
+            i.pending_kde_forwards = keep;
+            matched
+        };
+        let path = std::path::Path::new(file_path);
+        if path.is_file() {
+            for p in pending_forwards {
+                self.stage_and_send_forward(path, &p.display_name, &p.targets);
+            }
+        }
         let tid = {
             let mut guard = self.inner.borrow_mut();
             let i = &mut *guard;
-            i.m.attachment_received(std::path::Path::new(file_path), file_name, &i.store, &full_cache_dir())
+            i.m.attachment_received(path, file_name, &i.store, &full_cache_dir())
         };
         let Some(tid) = tid else {
             // Not an inline picture: KDE Connect saved a download.

@@ -379,6 +379,18 @@ pub struct ChatFlags {
     pub gm: bool,
 }
 
+/// One existing conversation the user can forward a message to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForwardChat {
+    pub thread_id: i64,
+    pub display_name: String,
+    pub address: String,
+    pub addresses: Vec<String>,
+    pub is_group: bool,
+    pub archived: bool,
+    pub pinned: bool,
+}
+
 /// What the user can do to a chat from its menu (Google Messages only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatAction {
@@ -515,6 +527,11 @@ impl Messages {
     /// Is Google Messages the source?
     pub fn is_gm(&self) -> bool {
         self.gm.is_some()
+    }
+
+    /// Can we send messages right now?
+    pub fn can_send(&self) -> bool {
+        self.device_id.is_some() && self.reachable
     }
 
     fn conversation_key(&self, addresses: &[String], fallback: &str, thread_id: i64) -> String {
@@ -829,6 +846,56 @@ impl Messages {
         v
     }
 
+    /// Every writable conversation the user can forward a message to:
+    /// non-archived first (pinned, then newest), then archived (newest first).
+    pub fn forward_chats(&self, hidden: &dyn HiddenStore) -> Vec<ForwardChat> {
+        let dev = self.device_id.as_deref().unwrap_or("");
+        let is_hidden = |c: &Conversation| {
+            let key = self.conversation_key(&c.addresses, &c.address, c.thread_id);
+            if key.is_empty() || dev.is_empty() {
+                return false;
+            }
+            let until = hidden.hidden_until(dev, &key);
+            until != 0 && c.sort_key() <= until
+        };
+        let mut items: Vec<(bool, bool, i64, ForwardChat)> = self
+            .index
+            .visible(Some(&is_hidden))
+            .into_iter()
+            .filter(|c| c.thread_id >= 0)
+            .filter_map(|c| {
+                let (archived, pinned) = if let Some(gm) = &self.gm {
+                    let threads = self.conversation_threads(c.thread_id);
+                    let chats: Vec<&GmChat> = threads.iter().filter_map(|t| gm.chats.get(t)).collect();
+                    // Skip read-only Google Messages chats (e.g. one-way businesses).
+                    if !chats.is_empty() && chats.iter().all(|ch| ch.read_only) {
+                        return None;
+                    }
+                    let archived = gm.archived.contains(&c.thread_id);
+                    let pinned =
+                        gm.pins.get(&c.thread_id).copied().unwrap_or_else(|| threads.iter().any(|t| gm.pinned_phone.contains(t)));
+                    (archived, pinned)
+                } else {
+                    (false, false)
+                };
+                let fc = ForwardChat {
+                    thread_id: c.thread_id,
+                    display_name: c.display_name.clone(),
+                    address: c.address.clone(),
+                    addresses: c.addresses.clone(),
+                    is_group: c.is_group(),
+                    archived,
+                    pinned,
+                };
+                Some((archived, pinned, c.sort_key(), fc))
+            })
+            .collect();
+        items.sort_by_key(|(archived, pinned, sort_key, _)| {
+            (*archived, std::cmp::Reverse(*pinned), std::cmp::Reverse(*sort_key))
+        });
+        items.into_iter().map(|(_, _, _, fc)| fc).collect()
+    }
+
     // ── user actions ───────────────────────────────────────────────
 
     /// The user opened a conversation.
@@ -1043,6 +1110,34 @@ impl Messages {
     /// Send from the compose bar.
     pub fn send(&mut self, thread_id: i64, text: &str) -> Vec<Effect> {
         self.send_with(thread_id, text, Vec::new())
+    }
+
+    /// Forward text and/or attachments to an existing conversation. Never
+    /// carries an in-progress reply from the open chat.
+    pub fn forward_to_thread(&mut self, thread_id: i64, text: &str, attachments: Vec<String>) -> Vec<Effect> {
+        self.gm_reply_next(None);
+        self.send_with(thread_id, text, attachments)
+    }
+
+    /// Forward text and/or attachments to a phone number / contact (uses an
+    /// existing 1:1 thread if there is one, else starts a new chat).
+    pub fn forward_to_address(&mut self, address: &str, text: &str, attachments: Vec<String>) -> Vec<Effect> {
+        self.gm_reply_next(None);
+        if !self.can_send() {
+            return vec![Effect::Toast(TOAST_NOT_CONNECTED)];
+        }
+        if text.trim().is_empty() && attachments.is_empty() {
+            return Vec::new();
+        }
+        if let Some(existing) = self.find_thread_for_address(address) {
+            return self.send_existing(existing, text, attachments);
+        }
+        let addresses = vec![address.to_string()];
+        if self.gm.is_some() {
+            vec![Effect::GmSendNew { addresses, text: text.to_string(), attachments }]
+        } else {
+            vec![Effect::SendNew { addresses, text: text.to_string(), attachments }]
+        }
     }
 
     /// Send text and/or attachments (local file paths, as Python passes
@@ -3766,6 +3861,52 @@ mod tests {
             let mut p = panel();
             p.m.reset_for_device(Some("dev1"), true);
             assert!(!p.m.is_gm());
+        }
+
+        #[test]
+        fn forward_chats_skips_read_only_and_orders_inbox_before_archived() {
+            let mut p = panel();
+            p.chat(&chat("old", &["+13165551111"], false, 1000));
+            let mut ro = chat("ro", &["Shop@rbm.goog"], false, 9000);
+            ro.read_only = true;
+            p.chat(&ro);
+            let mut arch = chat("arch", &["+13165552222"], false, 8000);
+            arch.archived = true;
+            p.chat(&arch);
+            let mut pin = chat("pin", &["+13165553333"], false, 500);
+            pin.pinned = true;
+            p.chat(&pin);
+            let list = p.m.forward_chats(&p.hidden);
+            let addrs: Vec<&str> = list.iter().map(|c| c.address.as_str()).collect();
+            assert_eq!(addrs, vec!["+13165553333", "+13165551111", "+13165552222"]);
+            assert!(!list[0].archived && list[0].pinned);
+            assert!(list[2].archived);
+        }
+
+        #[test]
+        fn forward_clears_pending_reply_and_routes_new_or_existing_address() {
+            let mut p = panel();
+            p.chat(&chat("a", &["+13165551111"], false, 2000));
+            let tid = p.store.gm_local_id("conv", "a");
+            p.m.gm_reply_next(Some("msg-123".into()));
+            let e = p.m.forward_to_thread(tid, "hello", vec![]);
+            assert!(matches!(&e[0], Effect::GmSend { conv, text, reply_to: None, .. } if conv == "a" && text == "hello"));
+            // Forwarding by an existing number reuses its thread.
+            let e = p.m.forward_to_address("+1 (316) 555-1111", "", vec!["/tmp/a.jpg".into()]);
+            assert!(matches!(
+                &e[0],
+                Effect::GmSend { conv, file: Some(f), reply_to: None, .. } if conv == "a" && f == "/tmp/a.jpg"
+            ));
+            // Forwarding by a new number emits GmSendNew.
+            let e = p.m.forward_to_address("+13165559999", "hey", vec![]);
+            assert_eq!(
+                e,
+                vec![Effect::GmSendNew {
+                    addresses: vec!["+13165559999".into()],
+                    text: "hey".into(),
+                    attachments: vec![],
+                }]
+            );
         }
     }
 }

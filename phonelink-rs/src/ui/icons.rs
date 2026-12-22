@@ -29,6 +29,7 @@ const FALLBACKS: &[(&str, &[&str])] = &[
     ("view-pin-symbolic", &["pin-symbolic", "window-pin-symbolic"]),
     // The calls button (a handset).
     ("call-start-symbolic", &["call-incoming-symbolic", "phone-symbolic"]),
+    ("mail-forward-symbolic", &["mail-forward", "document-send-symbolic", "mail-send-symbolic"]),
 ];
 
 fn theme() -> Option<gtk::IconTheme> {

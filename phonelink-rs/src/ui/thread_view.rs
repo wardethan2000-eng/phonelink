@@ -289,6 +289,18 @@ thread_local! {
 
 // ── widgets ────────────────────────────────────────────────────────
 
+/// What the user asked to forward from a message's right-click menu.
+#[derive(Debug, Clone)]
+pub enum ForwardItem {
+    Text(String),
+    Attachment {
+        attachment: Box<Attachment>,
+        local_path: Option<PathBuf>,
+        display_name: String,
+        is_image: bool,
+    },
+}
+
 /// Callbacks the bubbles need from the page.
 #[derive(Clone)]
 pub struct BubbleActions {
@@ -299,6 +311,8 @@ pub struct BubbleActions {
     pub react: Rc<dyn Fn(i64, String)>,
     /// Reply to the message `uid` (through Google Messages).
     pub reply: Rc<dyn Fn(i64)>,
+    /// Forward a text, image, or file to another chat.
+    pub forward: Rc<dyn Fn(ForwardItem)>,
     /// Does the messages helper do this (`react`, `reply`...)?
     pub allowed: Rc<dyn Fn(&str) -> bool>,
 }
@@ -373,7 +387,7 @@ impl Bubble {
         for att in &msg.attachments {
             match image_widget(att, sent, actions, &extras, msg.uid) {
                 Some(w) => widget.append(&w),
-                None => frame.append(&file_chip(att, actions)),
+                None => frame.append(&file_chip(att, actions, &extras, msg.uid)),
             }
         }
         if frame.first_child().is_some() {
@@ -542,6 +556,16 @@ impl Bubble {
             react_items(&menu, &popover, e, uid, actions);
         }
         if !self.message.body.is_empty() {
+            if (actions.allowed)("send_text") {
+                let forward = gtk::Button::with_label("Forward…");
+                forward.add_css_class("flat");
+                let (act, text, pop) = (actions.forward.clone(), self.message.body.clone(), popover.clone());
+                forward.connect_clicked(move |_| {
+                    pop.popdown();
+                    act(ForwardItem::Text(text.clone()));
+                });
+                menu.append(&forward);
+            }
             let copy = gtk::Button::with_label("Copy text");
             copy.add_css_class("flat");
             let (text, pop) = (self.message.body.clone(), popover.clone());
@@ -600,11 +624,11 @@ impl Bubble {
     }
 }
 
-/// A file chip has its own right-click menu.
+/// A file chip (or inline video/audio player) has its own right-click menu.
 fn on_file_chip(frame: &gtk::Box, x: f64, y: f64) -> bool {
     let mut w = frame.pick(x, y, gtk::PickFlags::DEFAULT);
     while let Some(widget) = w {
-        if widget.has_css_class("message-file-chip") {
+        if widget.has_css_class("message-file-chip") || widget.has_css_class("message-media") {
             return true;
         }
         if widget == *frame.upcast_ref::<gtk::Widget>() {
@@ -636,6 +660,7 @@ enum FileAction {
     CopyImage,
     Save,
     Download,
+    Forward,
 }
 
 fn run_action(
@@ -647,6 +672,18 @@ fn run_action(
 ) {
     let name = attachment_name(att);
     match (action, path) {
+        (FileAction::Forward, _) => {
+            let local_path = existing_full_in(&full_cache_dir(), att)
+                .or_else(|| path.map(Path::to_path_buf))
+                .or_else(|| attachment_local_path(att))
+                .filter(|p| p.is_file());
+            (actions.forward)(ForwardItem::Attachment {
+                attachment: Box::new(att.clone()),
+                local_path,
+                display_name: name,
+                is_image: is_image(att),
+            });
+        }
         (FileAction::Open, Some(p)) => open_file(p),
         (FileAction::CopyImage, Some(p)) => match super::decodable_image(p).map(|_| gdk::Texture::from_filename(p)) {
             Some(Ok(tex)) => widget.clipboard().set_texture(&tex),
@@ -823,11 +860,19 @@ fn image_widget(
         right.connect_pressed(move |g, _, x, y| {
             g.set_state(gtk::EventSequenceState::Claimed);
             let e = extras.borrow().clone();
+            let mut items = vec![
+                ("Open", FileAction::Open),
+                ("Copy image", FileAction::CopyImage),
+                ("Save image…", FileAction::Save),
+            ];
+            if (acts.allowed)("send_media") {
+                items.push(("Forward…", FileAction::Forward));
+            }
             context_menu(
                 &anchor,
                 x,
                 y,
-                &[("Open", FileAction::Open), ("Copy image", FileAction::CopyImage), ("Save image…", FileAction::Save)],
+                &items,
                 run.clone(),
                 e.as_ref().filter(|e| !e.msg_id.is_empty()).map(|e| (e, uid, &acts)),
             );
@@ -886,8 +931,8 @@ fn image_widget(
 }
 
 /// Any other file (or a picture we have no data for): a chip in the bubble.
-/// Click opens it (or asks the phone for it); right-click has Open / Save.
-fn file_chip(att: &Attachment, actions: &BubbleActions) -> gtk::Widget {
+/// Click opens it (or asks the phone for it); right-click has Open / Save / Forward.
+fn file_chip(att: &Attachment, actions: &BubbleActions, extras: &SharedExtras, uid: i64) -> gtk::Widget {
     // Google Messages files of any kind land in the cache once fetched.
     let from_google = crate::core::gm::gm_media(att).is_some();
     let path = if is_image(att) || from_google { existing_full_in(&full_cache_dir(), att) } else { None }
@@ -908,12 +953,14 @@ fn file_chip(att: &Attachment, actions: &BubbleActions) -> gtk::Widget {
     label.set_max_width_chars(32);
     label.set_halign(gtk::Align::Start);
     row.append(&label);
-    if path.is_none() && (att.part_id != 0 || from_google) {
+    let can_download = att.part_id != 0 || from_google;
+    if path.is_none() && can_download {
         let hint = gtk::Label::new(Some("Click to download"));
         hint.add_css_class("caption");
         hint.add_css_class("dim-label");
         row.append(&hint);
     }
+    let local = path.is_some();
     let run: Rc<dyn Fn(FileAction)> = {
         let (w, p, a, acts) = (row.clone().upcast::<gtk::Widget>(), path.clone(), att.clone(), actions.clone());
         Rc::new(move |action| run_action(action, &w, p.as_deref(), &a, &acts))
@@ -921,27 +968,12 @@ fn file_chip(att: &Attachment, actions: &BubbleActions) -> gtk::Widget {
     let left = gtk::GestureClick::new();
     left.set_button(gdk::BUTTON_PRIMARY);
     {
-        let (run, local) = (run.clone(), path.is_some());
+        let run = run.clone();
         left.connect_released(move |_, _, _, _| run(if local { FileAction::Open } else { FileAction::Download }));
     }
     row.add_controller(left);
-    let right = gtk::GestureClick::new();
-    right.set_button(gdk::BUTTON_SECONDARY);
-    {
-        let (run, anchor, local) = (run.clone(), row.clone().upcast::<gtk::Widget>(), path.is_some());
-        right.connect_pressed(move |g, _, x, y| {
-            g.set_state(gtk::EventSequenceState::Claimed);
-            let items: &[(&'static str, FileAction)] = if local {
-                &[("Open", FileAction::Open), ("Save as…", FileAction::Save)]
-            } else {
-                &[("Download from phone", FileAction::Download)]
-            };
-            context_menu(&anchor, x, y, items, run.clone(), None);
-        });
-    }
-    row.add_controller(right);
     // A voice message or video that is here plays in the chat.
-    match (path, att.mime_type.split('/').next()) {
+    let outer: gtk::Widget = match (path, att.mime_type.split('/').next()) {
         (Some(p), Some(kind @ ("audio" | "video"))) => {
             let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
             column.add_css_class("message-media");
@@ -959,7 +991,35 @@ fn file_chip(att: &Attachment, actions: &BubbleActions) -> gtk::Widget {
             column.upcast()
         }
         _ => row.upcast(),
+    };
+    let right = gtk::GestureClick::new();
+    right.set_button(gdk::BUTTON_SECONDARY);
+    right.set_propagation_phase(gtk::PropagationPhase::Capture);
+    {
+        let (run, anchor, extras, acts) = (run.clone(), outer.clone(), extras.clone(), actions.clone());
+        right.connect_pressed(move |g, _, x, y| {
+            g.set_state(gtk::EventSequenceState::Claimed);
+            let mut items: Vec<(&'static str, FileAction)> = if local {
+                vec![("Open", FileAction::Open), ("Save as…", FileAction::Save)]
+            } else {
+                vec![("Download from phone", FileAction::Download)]
+            };
+            if (acts.allowed)("send_media") && (local || can_download) {
+                items.push(("Forward…", FileAction::Forward));
+            }
+            let e = extras.borrow().clone();
+            context_menu(
+                &anchor,
+                x,
+                y,
+                &items,
+                run.clone(),
+                e.as_ref().filter(|e| !e.msg_id.is_empty()).map(|e| (e, uid, &acts)),
+            );
+        });
     }
+    outer.add_controller(right);
+    outer
 }
 
 /// "Save as" with the attachment's name filled in.
@@ -2951,7 +3011,7 @@ pub fn files_from_uri_list(text: &str) -> Vec<PathBuf> {
 }
 
 /// An icon for a file by its type.
-fn file_icon(mime: &str) -> &'static str {
+pub(super) fn file_icon(mime: &str) -> &'static str {
     match mime.split('/').next().unwrap_or("") {
         "image" => "image-x-generic-symbolic",
         "video" => "video-x-generic-symbolic",

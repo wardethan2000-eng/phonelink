@@ -51,7 +51,7 @@ fn initial(name: &str, phone: &str) -> String {
     src.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default()
 }
 
-fn build_avatar(name: &str, phone: &str, is_group: bool, group_count: usize) -> gtk::Widget {
+pub(super) fn build_avatar(name: &str, phone: &str, is_group: bool, group_count: usize) -> gtk::Widget {
     if !is_group && let Some(path) = contact_photo_path(phone) {
         let picture = gtk::Picture::new();
         picture.set_size_request(super::scale::px(46), super::scale::px(46));

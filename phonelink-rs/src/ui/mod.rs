@@ -5,6 +5,7 @@ pub mod calls_button;
 pub mod clipboard_page;
 pub mod conversation_list;
 pub mod files_page;
+pub mod forward_dialog;
 pub mod gm_link;
 pub mod gm_pair;
 pub mod google_sync;
@@ -161,6 +162,9 @@ menubutton.calls-ringing image { animation: calls-ring 1s ease-in-out infinite; 
   100% { transform: rotate(0deg); }
 }
 .compose-reply-bar { padding: 6px 4px 6px 10px; border-left: 3px solid @accent_color; border-radius: 4px; background-color: alpha(currentColor, 0.05); }
+.forward-preview { padding: 8px 10px; border-radius: 10px; background-color: alpha(currentColor, 0.06); }
+.forward-thumb { border-radius: 8px; }
+.forward-check { color: @accent_color; }
 ";
 
 fn load_css() {

@@ -148,6 +148,53 @@ pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     Err(io::Error::other("could not pick a temp file name"))
 }
 
+/// Copy `src` into a fresh private subfolder inside `forwarded/` under
+/// `clean_name` so the forwarded file keeps its display filename without
+/// touching the cached original.
+pub fn stage_file(src: &Path, clean_name: &str) -> io::Result<PathBuf> {
+    stage_file_in(&base_dir(), src, clean_name)
+}
+
+fn stage_file_in(base: &Path, src: &Path, clean_name: &str) -> io::Result<PathBuf> {
+    let root = dir_in(base, Some("forwarded"))?;
+    let name = super::attachments::sanitize_name(clean_name);
+    for _ in 0..100 {
+        let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let sub = root.join(format!("{}-{n}", std::process::id()));
+        match DirBuilder::new().mode(0o700).create(&sub) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+        let dest = sub.join(&name);
+        if let Err(e) = fs::copy(src, &dest).and_then(|_| tighten(&dest, 0o600)) {
+            let _ = fs::remove_file(&dest);
+            let _ = fs::remove_dir(&sub);
+            return Err(e);
+        }
+        return Ok(dest);
+    }
+    Err(io::Error::other("could not create a forwarding folder"))
+}
+
+/// Remove a file staged by [`stage_file`] and its per-forward subfolder.
+pub fn cleanup_staged(path: &Path) {
+    cleanup_staged_in(&base_dir(), path);
+}
+
+fn cleanup_staged_in(base: &Path, path: &Path) {
+    if !contains_in(base, path) {
+        return;
+    }
+    let _ = fs::remove_file(path);
+    let forwarded = base.join("forwarded");
+    if let Some(parent) = path.parent()
+        && parent.parent() == Some(forwarded.as_path())
+    {
+        let _ = fs::remove_dir(parent);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,5 +304,25 @@ mod tests {
         write_private(&p, b"two").unwrap();
         assert_eq!(fs::read(&p).unwrap(), b"two");
         assert_eq!(fs::read_dir(t.path()).unwrap().count(), 1, "no temp files left behind");
+    }
+
+    #[test]
+    fn stages_and_cleans_up_forwarded_files() {
+        let t = tempfile::tempdir().unwrap();
+        let base = t.path().join("phonelink");
+        let src = t.path().join("gm_ChZ123.pdf");
+        fs::write(&src, b"pdf-bytes").unwrap();
+        let staged = stage_file_in(&base, &src, "Invoice March.pdf").unwrap();
+        assert!(contains_in(&base, &staged));
+        assert_eq!(staged.file_name().unwrap(), "Invoice_March.pdf");
+        assert_eq!(fs::read(&staged).unwrap(), b"pdf-bytes");
+        assert_eq!(mode(&staged), 0o600);
+        assert_eq!(mode(staged.parent().unwrap()), 0o700);
+        let sub = staged.parent().unwrap().to_path_buf();
+        cleanup_staged_in(&base, &staged);
+        assert!(!staged.exists());
+        assert!(!sub.exists());
+        // Original file is untouched.
+        assert!(src.is_file());
     }
 }
