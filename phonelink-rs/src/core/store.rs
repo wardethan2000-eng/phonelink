@@ -72,6 +72,8 @@ CREATE TABLE IF NOT EXISTS gm_ids (
     local_id INTEGER NOT NULL,
     PRIMARY KEY (kind, gm_id)
 );
+CREATE INDEX IF NOT EXISTS idx_gm_ids_local
+    ON gm_ids (kind, local_id);
 ";
 
 const UPSERT_CONVERSATION: &str = "
@@ -106,8 +108,14 @@ pub struct MessageStore {
     batch_depth: Cell<u32>,
     /// Number of commits issued (autocommit writes, transactions, batch ends).
     commits: Cell<u64>,
-    /// Google Messages ids already looked up (`gm_local_id`).
-    gm_cache: std::cell::RefCell<HashMap<(String, String), i64>>,
+    /// Google Messages ids already looked up: kind → (gm_id → local_id).
+    gm_cache: std::cell::RefCell<HashMap<String, HashMap<String, i64>>>,
+    /// Reverse map: kind → (local_id → latest non-pending gm_id).
+    gm_rev_cache: std::cell::RefCell<HashMap<String, HashMap<i64, String>>>,
+    /// Highest local_id allocated per kind, so new ids don't scan the table.
+    gm_max_id: std::cell::RefCell<HashMap<String, i64>>,
+    /// Whether `gm_ids` has been preloaded from SQLite into the maps above.
+    gm_loaded: Cell<bool>,
 }
 
 impl MessageStore {
@@ -123,7 +131,16 @@ impl MessageStore {
                 None
             }
         };
-        let store = Self { path, conn, batch_depth: Cell::new(0), commits: Cell::new(0), gm_cache: Default::default() };
+        let store = Self {
+            path,
+            conn,
+            batch_depth: Cell::new(0),
+            commits: Cell::new(0),
+            gm_cache: Default::default(),
+            gm_rev_cache: Default::default(),
+            gm_max_id: Default::default(),
+            gm_loaded: Cell::new(false),
+        };
         if store.conn.is_some() {
             store.migrate_contacts_json_logged();
         }
@@ -339,20 +356,18 @@ impl MessageStore {
         }
         let attachments = encode_attachments(&msg.attachments);
         self.write("upsert_message", |c| {
-            c.execute(
-                UPSERT_MESSAGE,
-                params![
-                    device_id,
-                    msg.uid,
-                    thread_id,
-                    msg.address,
-                    msg.body,
-                    msg.date,
-                    msg.msg_type,
-                    msg.read,
-                    attachments
-                ],
-            )?;
+            let mut stmt = c.prepare_cached(UPSERT_MESSAGE)?;
+            stmt.execute(params![
+                device_id,
+                msg.uid,
+                thread_id,
+                msg.address,
+                msg.body,
+                msg.date,
+                msg.msg_type,
+                msg.read,
+                attachments
+            ])?;
             Ok(())
         });
     }
@@ -364,19 +379,17 @@ impl MessageStore {
         }
         let addresses = encode_strings(&conv.addresses);
         self.write("upsert_conversation", |c| {
-            c.execute(
-                UPSERT_CONVERSATION,
-                params![
-                    device_id,
-                    conv.thread_id,
-                    conv.address,
-                    addresses,
-                    conv.display_name,
-                    conv.last_message,
-                    conv.last_date,
-                    i32::from(conv.is_read)
-                ],
-            )?;
+            let mut stmt = c.prepare_cached(UPSERT_CONVERSATION)?;
+            stmt.execute(params![
+                device_id,
+                conv.thread_id,
+                conv.address,
+                addresses,
+                conv.display_name,
+                conv.last_message,
+                conv.last_date,
+                i32::from(conv.is_read)
+            ])?;
             Ok(())
         });
     }
@@ -455,81 +468,107 @@ impl MessageStore {
             Ok(())
         });
         self.gm_cache.borrow_mut().clear();
+        self.gm_rev_cache.borrow_mut().clear();
+        self.gm_max_id.borrow_mut().clear();
+        self.gm_loaded.set(true);
     }
 
     // ── Google Messages ids (the Python app doesn't know this table) ──
 
+    /// Load every persisted `gm_ids` row once so forward, reverse, and next-id
+    /// lookups are O(1) in-memory map hits instead of per-message SQL scans.
+    fn ensure_gm_loaded(&self) {
+        if self.gm_loaded.replace(true) {
+            return;
+        }
+        let Some(conn) = self.conn.as_ref() else { return };
+        let result = (|| -> Result<(), rusqlite::Error> {
+            let mut stmt = conn.prepare("SELECT kind, gm_id, local_id FROM gm_ids ORDER BY rowid ASC")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?;
+            let mut fwd = self.gm_cache.borrow_mut();
+            let mut rev = self.gm_rev_cache.borrow_mut();
+            let mut max_id = self.gm_max_id.borrow_mut();
+            for row in rows {
+                let (kind, gm_id, local_id) = row?;
+                let top = max_id.entry(kind.clone()).or_insert(0);
+                if local_id > *top {
+                    *top = local_id;
+                }
+                if !gm_id.starts_with("pending:") {
+                    rev.entry(kind.clone()).or_default().insert(local_id, gm_id.clone());
+                }
+                fwd.entry(kind).or_default().insert(gm_id, local_id);
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            log::warn!("store.load gm_ids failed: {e}");
+        }
+    }
+
+    fn cache_gm_id(&self, kind: &str, gm_id: &str, local_id: i64) {
+        {
+            let mut max_id = self.gm_max_id.borrow_mut();
+            let top = max_id.entry(kind.to_string()).or_insert(0);
+            if local_id > *top {
+                *top = local_id;
+            }
+        }
+        if !gm_id.starts_with("pending:") {
+            self.gm_rev_cache
+                .borrow_mut()
+                .entry(kind.to_string())
+                .or_default()
+                .insert(local_id, gm_id.to_string());
+        }
+        self.gm_cache
+            .borrow_mut()
+            .entry(kind.to_string())
+            .or_default()
+            .insert(gm_id.to_string(), local_id);
+    }
+
     /// The local number for one of Google Messages' string ids (`kind` is
     /// "conv" or "msg"), allocated on first sight (1, 2, ...) and kept.
     pub fn gm_local_id(&self, kind: &str, gm_id: &str) -> i64 {
-        let key = (kind.to_string(), gm_id.to_string());
-        let id = match self.gm_known(kind, gm_id) {
-            Some(id) => id,
-            None => {
-                let in_db = self
-                    .conn
-                    .as_ref()
-                    .and_then(|c| c.query_row("SELECT MAX(local_id) FROM gm_ids WHERE kind=?", params![kind], |r| r.get::<_, Option<i64>>(0)).ok().flatten())
-                    .unwrap_or(0);
-                let in_memory = self.gm_cache.borrow().iter().filter(|((k, _), _)| k == kind).map(|(_, &v)| v).max().unwrap_or(0);
-                let id = in_db.max(in_memory) + 1;
-                self.write("gm_local_id", |c| {
-                    c.execute("INSERT OR REPLACE INTO gm_ids (kind, gm_id, local_id) VALUES (?, ?, ?)", params![kind, gm_id, id])?;
-                    Ok(())
-                });
-                id
-            }
-        };
-        self.gm_cache.borrow_mut().insert(key, id);
+        self.ensure_gm_loaded();
+        if let Some(&id) = self.gm_cache.borrow().get(kind).and_then(|m| m.get(gm_id)) {
+            return id;
+        }
+        let id = self.gm_max_id.borrow().get(kind).copied().unwrap_or(0) + 1;
+        self.write("gm_local_id", |c| {
+            let mut stmt = c.prepare_cached("INSERT OR REPLACE INTO gm_ids (kind, gm_id, local_id) VALUES (?, ?, ?)")?;
+            stmt.execute(params![kind, gm_id, id])?;
+            Ok(())
+        });
+        self.cache_gm_id(kind, gm_id, id);
         id
     }
 
     /// The local number already given to one of Google Messages' ids.
     pub fn gm_known(&self, kind: &str, gm_id: &str) -> Option<i64> {
-        let key = (kind.to_string(), gm_id.to_string());
-        if let Some(&id) = self.gm_cache.borrow().get(&key) {
-            return Some(id);
-        }
-        let found = self.conn.as_ref().and_then(|c| {
-            c.query_row("SELECT local_id FROM gm_ids WHERE kind=? AND gm_id=?", params![kind, gm_id], |r| r.get::<_, i64>(0))
-                .optional()
-                .unwrap_or_else(|e| {
-                    log::warn!("store.gm_known failed: {e}");
-                    None
-                })
-        });
-        if let Some(id) = found {
-            self.gm_cache.borrow_mut().insert(key, id);
-        }
-        found
+        self.ensure_gm_loaded();
+        self.gm_cache.borrow().get(kind).and_then(|m| m.get(gm_id)).copied()
     }
 
     /// Make Google Messages' `gm_id` map to an existing local id: a text
     /// sent from here was shown under its own id before the phone named it.
     pub fn gm_alias(&self, kind: &str, gm_id: &str, local_id: i64) {
+        self.ensure_gm_loaded();
         self.write("gm_alias", |c| {
-            c.execute("INSERT OR REPLACE INTO gm_ids (kind, gm_id, local_id) VALUES (?, ?, ?)", params![kind, gm_id, local_id])?;
+            let mut stmt = c.prepare_cached("INSERT OR REPLACE INTO gm_ids (kind, gm_id, local_id) VALUES (?, ?, ?)")?;
+            stmt.execute(params![kind, gm_id, local_id])?;
             Ok(())
         });
-        self.gm_cache.borrow_mut().insert((kind.to_string(), gm_id.to_string()), local_id);
+        self.cache_gm_id(kind, gm_id, local_id);
     }
 
     /// Reverse lookup: Google Messages' real string id for a local id (skips
     /// local `pending:` placeholders so unsent messages aren't mistaken for
     /// confirmed ones).
     pub fn gm_id_for(&self, kind: &str, local_id: i64) -> Option<String> {
-        self.conn.as_ref().and_then(|c| {
-            c.query_row(
-                "SELECT gm_id FROM gm_ids WHERE kind=? AND local_id=? AND gm_id NOT LIKE 'pending:%' ORDER BY rowid DESC LIMIT 1",
-                params![kind, local_id],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-            .unwrap_or_else(|e| {
-                log::warn!("store.gm_id_for failed: {e}");
-                None
-            })
-        })
+        self.ensure_gm_loaded();
+        self.gm_rev_cache.borrow().get(kind).and_then(|m| m.get(&local_id)).cloned()
     }
 
     pub fn meta(&self, key: &str) -> Option<String> {
@@ -1258,10 +1297,15 @@ mod tests {
 
     #[test]
     fn gm_id_for_skips_pending_placeholders() {
-        let s = MessageStore::in_memory();
-        let uid = s.gm_local_id("msg", "pending:tmp_1");
-        assert_eq!(s.gm_id_for("msg", uid), None);
-        s.gm_alias("msg", "real-msg-42", uid);
-        assert_eq!(s.gm_id_for("msg", uid).as_deref(), Some("real-msg-42"));
+        let f = fixture();
+        let uid = f.store.gm_local_id("msg", "pending:tmp_1");
+        assert_eq!(f.store.gm_id_for("msg", uid), None);
+        f.store.gm_alias("msg", "real-msg-42", uid);
+        assert_eq!(f.store.gm_id_for("msg", uid).as_deref(), Some("real-msg-42"));
+        // Persisted across reopen, still skipping pending placeholders.
+        let reopened = MessageStore::open(f._dir.path().join("messages.db"));
+        assert_eq!(reopened.gm_id_for("msg", uid).as_deref(), Some("real-msg-42"));
+        assert_eq!(reopened.gm_known("msg", "real-msg-42"), Some(uid));
+        assert_eq!(reopened.gm_local_id("msg", "another-msg"), uid + 1);
     }
 }

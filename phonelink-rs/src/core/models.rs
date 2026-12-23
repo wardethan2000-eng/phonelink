@@ -191,11 +191,15 @@ impl Conversation {
     }
 
     pub fn time_label(&self) -> String {
+        self.time_label_at(Local::now())
+    }
+
+    pub fn time_label_at(&self, now: DateTime<Local>) -> String {
         let ts = self.sort_key();
         if ts == 0 {
             return String::new();
         }
-        conversation_time_label(local_from_ms(ts), Local::now())
+        conversation_time_label(local_from_ms(ts), now)
     }
 }
 

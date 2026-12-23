@@ -36,7 +36,9 @@ pub fn icon(image: &gtk::Image, n: i32) {
     use gtk::prelude::*;
     image.set_pixel_size(px(n));
     SIZED.with_borrow_mut(|v| {
-        v.retain(|(w, _)| w.upgrade().is_some());
+        if v.len() >= 128 && v.len() == v.capacity() {
+            v.retain(|(w, _)| w.upgrade().is_some());
+        }
         v.push((image.downgrade(), n));
     });
 }

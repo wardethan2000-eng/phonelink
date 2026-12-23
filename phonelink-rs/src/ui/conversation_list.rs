@@ -121,14 +121,14 @@ struct Summary {
 }
 
 impl Summary {
-    fn of(c: &Conversation, flags: ChatFlags) -> Self {
+    fn of(c: &Conversation, flags: ChatFlags, now: chrono::DateTime<chrono::Local>) -> Self {
         Self {
             pinned: flags.pinned,
             muted: flags.muted,
             name: display_text(c),
             address: c.address.clone(),
             addresses: c.addresses.clone(),
-            time: c.time_label(),
+            time: c.time_label_at(now),
             preview: c.preview(),
             last_message: c.last_message.clone(),
             is_read: c.is_read,
@@ -173,8 +173,8 @@ struct Row {
 }
 
 impl Row {
-    fn new(c: &Conversation, flags: ChatFlags) -> Self {
-        let summary = Summary::of(c, flags);
+    fn new(c: &Conversation, flags: ChatFlags, now: chrono::DateTime<chrono::Local>) -> Self {
+        let summary = Summary::of(c, flags, now);
         let row = gtk::ListBoxRow::new();
         let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         hbox.set_margin_top(10);
@@ -240,8 +240,16 @@ impl Row {
     /// Show or hide the row for a search, with the matching text in place of
     /// the preview when the match is in a message.
     fn apply_search(&mut self, needle: &str, hit: Option<&Hit>) {
+        if needle.trim().is_empty() && self.showing_hit.is_none() {
+            if !self.row.is_visible() {
+                self.row.set_visible(true);
+            }
+            return;
+        }
         let (visible, hit) = search_view(&self.summary, needle, hit);
-        self.row.set_visible(visible);
+        if self.row.is_visible() != visible {
+            self.row.set_visible(visible);
+        }
         let wanted = hit.map(|h| (h.uid, h.snippet.clone(), h.count));
         if wanted == self.showing_hit {
             return;
@@ -1104,6 +1112,7 @@ impl ConversationList {
             .filter(|n| !n.is_empty())
             .collect();
 
+        let now = chrono::Local::now();
         let mut budget = if st.rows.is_empty() { FIRST_ROWS } else { MORE_ROWS };
         let mut pending = false;
         let mut pos = 0usize;
@@ -1117,7 +1126,7 @@ impl ConversationList {
                 budget -= 1;
             }
             let flags = st.flags.get(&tid).copied().unwrap_or_default();
-            let summary = Summary::of(c, flags);
+            let summary = Summary::of(c, flags, now);
             // A different avatar means a new row.
             if st.rows.get(&tid).is_some_and(|r| r.summary.avatar_key != summary.avatar_key)
                 && let Some(old) = st.rows.remove(&tid)
@@ -1134,7 +1143,7 @@ impl ConversationList {
                     }
                 }
                 None => {
-                    let row = Row::new(c, flags);
+                    let row = Row::new(c, flags, now);
                     self.listbox.insert(&row.row, pos as i32);
                     st.order.insert(pos, tid);
                     st.rows.insert(tid, row);

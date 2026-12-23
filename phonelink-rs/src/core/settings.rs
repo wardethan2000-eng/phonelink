@@ -616,6 +616,10 @@ impl Settings {
 
     // ── Hidden conversations ───────────────────────────────────────
 
+    pub fn has_hidden_conversations(&self, device_id: &str) -> bool {
+        !device_id.is_empty() && self.hidden.get(device_id).is_some_and(|m| !m.is_empty())
+    }
+
     pub fn conversation_hidden_until(&self, device_id: &str, conversation_key: &str) -> i64 {
         if device_id.is_empty() || conversation_key.is_empty() {
             return 0;

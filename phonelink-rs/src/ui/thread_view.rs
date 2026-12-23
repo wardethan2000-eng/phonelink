@@ -59,12 +59,12 @@ const IMAGE_CACHE_MAX: usize = 64;
 /// ...and at most this many bytes of pixels (64 full photos at 2× display
 /// size would be ~190 MB).
 const IMAGE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
-/// Opening a chat lays out this many of the newest bubbles at once; the rest
-/// of the window is added above in batches of [`BUILD_BATCH`], one per idle
-/// callback, so no frame waits on 60 bubbles (laptop, 2026-11-06: 80–155 ms
-/// stalls per open, almost all GTK layout).
-const FIRST_BATCH: usize = 15;
-const BUILD_BATCH: usize = 8;
+/// Opening a chat lays out this many of the newest bubbles at once (enough to
+/// fill the viewport immediately); the rest of the window is added above in
+/// batches of [`BUILD_BATCH`], one per idle callback, while the scroll anchor
+/// keeps the visible bubbles motionless.
+const FIRST_BATCH: usize = 24;
+const BUILD_BATCH: usize = 12;
 
 // ── pure helpers ───────────────────────────────────────────────────
 
@@ -161,8 +161,13 @@ static URL_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 const URL_TRAILING_PUNCTUATION: &str = ".,!?;:)]}";
 
-/// Pango markup with clickable links, and whether there were any.
-pub fn message_markup(text: &str) -> (String, bool) {
+/// Fast check for bubbles: returns Pango markup only when `text` actually
+/// contains a clickable link, skipping regex and markup-escaping work on the
+/// common plain-text path.
+fn link_markup(text: &str) -> Option<String> {
+    if !text.contains('.') && !text.contains(':') {
+        return None;
+    }
     let mut out = String::new();
     let mut last = 0;
     let mut has_links = false;
@@ -173,7 +178,9 @@ pub fn message_markup(text: &str) -> (String, bool) {
             continue;
         }
         let end = start + raw.len();
-        let uri = if raw.to_lowercase().starts_with("http://") || raw.to_lowercase().starts_with("https://") {
+        let uri = if raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("http://")
+            || raw.len() >= 8 && raw[..8].eq_ignore_ascii_case("https://")
+        {
             raw.to_string()
         } else {
             format!("https://{raw}")
@@ -184,10 +191,18 @@ pub fn message_markup(text: &str) -> (String, bool) {
         has_links = true;
     }
     if !has_links {
-        return (glib::markup_escape_text(text).to_string(), false);
+        return None;
     }
     out.push_str(&glib::markup_escape_text(&text[last..]));
-    (out, true)
+    Some(out)
+}
+
+/// Pango markup with clickable links, and whether there were any.
+pub fn message_markup(text: &str) -> (String, bool) {
+    match link_markup(text) {
+        Some(m) => (m, true),
+        None => (glib::markup_escape_text(text).to_string(), false),
+    }
 }
 
 fn clock(ts: chrono::DateTime<chrono::Local>) -> String {
@@ -322,15 +337,17 @@ struct Bubble {
     /// The text, when it has no links (links are markup already).
     body: Option<gtk::Label>,
     revealer: gtk::Revealer,
+    /// Timestamp label inside `revealer` is created lazily on first reveal.
+    time_built: Cell<bool>,
     /// The send route on its own, shown while the time is hidden.
     route_tag: Option<gtk::Label>,
     message: SmsMessage,
     /// The route it was drawn with (a delivery change redraws it).
     route: Option<SendRoute>,
-    /// "Replying to …" above the bubble.
-    quote_slot: gtk::Box,
-    /// Reaction chips under it.
-    reactions_slot: gtk::Box,
+    /// "Replying to …" above the bubble (created lazily only when present).
+    quote_slot: RefCell<Option<gtk::Box>>,
+    /// Reaction chips under it (created lazily only when present).
+    reactions_slot: RefCell<Option<gtk::Box>>,
     /// What Google Messages says about it (None: not matched).
     extras: SharedExtras,
 }
@@ -348,12 +365,6 @@ impl Bubble {
         widget.set_margin_start(if sent { 48 } else { 12 });
         widget.set_margin_end(if sent { 12 } else { 48 });
         let side = if sent { gtk::Align::End } else { gtk::Align::Start };
-        let quote_slot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        quote_slot.set_halign(side);
-        quote_slot.set_margin_start(12);
-        quote_slot.set_margin_end(12);
-        quote_slot.set_visible(false);
-        widget.append(&quote_slot);
 
         let extras = SharedExtras::default();
         let frame = gtk::Box::new(gtk::Orientation::Vertical, 3);
@@ -365,23 +376,26 @@ impl Bubble {
         // Its own width, not a wider quote's above it.
         frame.set_halign(side);
 
-        let (markup, has_links) = message_markup(&msg.body);
-        let body = gtk::Label::new(None);
-        body.set_wrap(true);
-        body.set_wrap_mode(pango::WrapMode::WordChar);
-        body.set_max_width_chars(50);
-        body.set_halign(gtk::Align::Start);
-        body.set_xalign(0.0);
-        body.set_selectable(!has_links);
-        body.add_css_class("message-zoomable");
-        if has_links {
-            body.set_markup(&markup);
+        let (body, has_links) = if msg.body.is_empty() {
+            (None, false)
         } else {
-            body.set_text(&msg.body);
-        }
-        if !msg.body.is_empty() {
-            frame.append(&body);
-        }
+            let markup = link_markup(&msg.body);
+            let has_links = markup.is_some();
+            let label = gtk::Label::new(None);
+            label.set_wrap(true);
+            label.set_wrap_mode(pango::WrapMode::WordChar);
+            label.set_max_width_chars(50);
+            label.set_halign(gtk::Align::Start);
+            label.set_xalign(0.0);
+            label.set_selectable(!has_links);
+            label.add_css_class("message-zoomable");
+            match markup {
+                Some(m) => label.set_markup(&m),
+                None => label.set_text(&msg.body),
+            }
+            frame.append(&label);
+            ((!has_links).then_some(label), has_links)
+        };
         // Pictures show as themselves, above the text; other files are a
         // chip inside the bubble.
         for att in &msg.attachments {
@@ -393,29 +407,10 @@ impl Bubble {
         if frame.first_child().is_some() {
             widget.append(&frame);
         }
-        let reactions_slot = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        reactions_slot.set_halign(side);
-        reactions_slot.set_margin_start(16);
-        reactions_slot.set_margin_end(16);
-        reactions_slot.set_visible(false);
-        widget.append(&reactions_slot);
 
         let revealer = gtk::Revealer::new();
         revealer.set_transition_type(gtk::RevealerTransitionType::SlideDown);
         revealer.set_transition_duration(160);
-        let mut label = format!("{} {}", if sent { "Sent" } else { "Received" }, clock(msg.timestamp()));
-        if let Some(r) = route {
-            label.push_str(" · ");
-            label.push_str(r.label());
-        }
-        let time = gtk::Label::new(Some(&label));
-        time.set_halign(if sent { gtk::Align::End } else { gtk::Align::Start });
-        time.add_css_class("dim-label");
-        time.add_css_class("caption");
-        time.add_css_class("message-timestamp");
-        time.set_margin_start(if sent { 0 } else { 12 });
-        time.set_margin_end(if sent { 12 } else { 0 });
-        revealer.set_child(Some(&time));
         widget.append(&revealer);
         // Only failed sends keep a permanent status tag under older bubbles;
         // normal delivery info ("RCS · Delivered", etc.) lives inside the
@@ -434,19 +429,21 @@ impl Bubble {
                 tag
             });
 
-        let body = (!has_links && !msg.body.is_empty()).then_some(body);
         let bubble = Rc::new(Self {
             widget,
             body,
             revealer,
+            time_built: Cell::new(false),
             route_tag,
             message: msg.clone(),
             route,
-            quote_slot,
-            reactions_slot,
+            quote_slot: RefCell::new(None),
+            reactions_slot: RefCell::new(None),
             extras,
         });
-        bubble.set_timestamp_visible(show_time);
+        if show_time {
+            bubble.set_timestamp_visible(true);
+        }
         // Right-click (or long-press) a text: react, reply, copy. Capture
         // phase, so the selectable label's own menu doesn't take it.
         let menu_click = gtk::GestureClick::new();
@@ -505,19 +502,32 @@ impl Bubble {
     }
 
     /// Show Google Messages' reactions and quote (None: no longer matched).
-    fn set_extras(&self, extras: Option<&Extras>, actions: &BubbleActions, jump: &Rc<dyn Fn(i64)>) {
+    /// Returns whether any visible child widget changed.
+    fn set_extras(&self, extras: Option<&Extras>, actions: &BubbleActions, jump: &Rc<dyn Fn(i64)>) -> bool {
         if self.extras.borrow().as_ref() == extras {
-            return;
+            return false;
         }
+        let had_visual = self.quote_slot.borrow().is_some() || self.reactions_slot.borrow().is_some();
+        let wants_visual = extras.is_some_and(|e| e.quote.is_some() || !e.reactions.is_empty());
         *self.extras.borrow_mut() = extras.cloned();
-        clear_box(&self.quote_slot);
-        clear_box(&self.reactions_slot);
+        if !had_visual && !wants_visual {
+            return false;
+        }
+        if let Some(slot) = self.quote_slot.borrow_mut().take() {
+            self.widget.remove(&slot);
+        }
+        if let Some(slot) = self.reactions_slot.borrow_mut().take() {
+            self.widget.remove(&slot);
+        }
         let Some(e) = extras else {
-            self.quote_slot.set_visible(false);
-            self.reactions_slot.set_visible(false);
-            return;
+            return had_visual;
         };
+        let side = if self.message.is_sent() { gtk::Align::End } else { gtk::Align::Start };
         if let Some(q) = &e.quote {
+            let slot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            slot.set_halign(side);
+            slot.set_margin_start(12);
+            slot.set_margin_end(12);
             let quote = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             quote.add_css_class("message-quote");
             let icon = gtk::Image::from_icon_name("mail-reply-sender-symbolic");
@@ -543,24 +553,33 @@ impl Bubble {
                 click.connect_released(move |_, _, _, _| jump(uid));
                 quote.add_controller(click);
             }
-            self.quote_slot.append(&quote);
+            slot.append(&quote);
+            self.widget.prepend(&slot);
+            *self.quote_slot.borrow_mut() = Some(slot);
         }
-        self.quote_slot.set_visible(e.quote.is_some());
-        for chip in &e.reactions {
-            let label = if chip.count > 1 { format!("{} {}", chip.emoji, chip.count) } else { chip.emoji.clone() };
-            let b = gtk::Button::with_label(&label);
-            b.add_css_class("reaction-chip");
-            if chip.mine {
-                b.add_css_class("reaction-mine");
+        if !e.reactions.is_empty() {
+            let slot = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            slot.set_halign(side);
+            slot.set_margin_start(16);
+            slot.set_margin_end(16);
+            for chip in &e.reactions {
+                let label = if chip.count > 1 { format!("{} {}", chip.emoji, chip.count) } else { chip.emoji.clone() };
+                let b = gtk::Button::with_label(&label);
+                b.add_css_class("reaction-chip");
+                if chip.mine {
+                    b.add_css_class("reaction-mine");
+                }
+                if !chip.who.is_empty() {
+                    b.set_tooltip_text(Some(&chip.who));
+                }
+                let (react, uid, emoji) = (actions.react.clone(), self.message.uid, chip.emoji.clone());
+                b.connect_clicked(move |_| react(uid, emoji.clone()));
+                slot.append(&b);
             }
-            if !chip.who.is_empty() {
-                b.set_tooltip_text(Some(&chip.who));
-            }
-            let (react, uid, emoji) = (actions.react.clone(), self.message.uid, chip.emoji.clone());
-            b.connect_clicked(move |_| react(uid, emoji.clone()));
-            self.reactions_slot.append(&b);
+            self.widget.insert_child_after(&slot, self.revealer.prev_sibling().as_ref());
+            *self.reactions_slot.borrow_mut() = Some(slot);
         }
-        self.reactions_slot.set_visible(!e.reactions.is_empty());
+        true
     }
 
     /// The right-click menu: reactions and Reply when Google Messages knows
@@ -632,6 +651,22 @@ impl Bubble {
     }
 
     fn set_timestamp_visible(&self, visible: bool) {
+        if visible && !self.time_built.replace(true) {
+            let sent = self.message.is_sent();
+            let mut label = format!("{} {}", if sent { "Sent" } else { "Received" }, clock(self.message.timestamp()));
+            if let Some(r) = self.route {
+                label.push_str(" · ");
+                label.push_str(r.label());
+            }
+            let time = gtk::Label::new(Some(&label));
+            time.set_halign(if sent { gtk::Align::End } else { gtk::Align::Start });
+            time.add_css_class("dim-label");
+            time.add_css_class("caption");
+            time.add_css_class("message-timestamp");
+            time.set_margin_start(if sent { 0 } else { 12 });
+            time.set_margin_end(if sent { 12 } else { 0 });
+            self.revealer.set_child(Some(&time));
+        }
         self.revealer.set_reveal_child(visible);
         if let Some(tag) = &self.route_tag {
             tag.set_visible(!visible);
@@ -657,12 +692,6 @@ fn on_file_chip(frame: &gtk::Box, x: f64, y: f64) -> bool {
         w = widget.parent();
     }
     false
-}
-
-fn clear_box(b: &gtk::Box) {
-    while let Some(child) = b.first_child() {
-        b.remove(&child);
-    }
 }
 
 fn open_file(path: &Path) {
@@ -2158,24 +2187,33 @@ impl ThreadView {
     /// state is busy (try again).
     fn apply_scroll_fix(&self) -> bool {
         let a = self.scroll.vadjustment();
-        let target = {
+        let (target, reveal_now) = {
             let Ok(mut st) = self.state.try_borrow_mut() else {
                 return false;
             };
-            if !st.scroll_fix_queued {
+            let reveal_now = st.revealing && st.reveal.is_none() && a.upper() > 0.0;
+            if !st.scroll_fix_queued && !reveal_now {
                 return true;
             }
             st.scroll_fix_queued = false;
-            match st.anchor_from_bottom {
+            let target = match st.anchor_from_bottom {
                 // Older bubbles going in above: keep what is on screen.
                 Some(from_bottom) => Some(a.upper() - from_bottom),
-                None if st.pinned => Some(a.upper() - a.page_size()),
+                None if st.pinned || reveal_now => Some((a.upper() - a.page_size()).max(a.lower())),
                 None => None,
+            };
+            if reveal_now {
+                st.revealing = false;
             }
+            (target, reveal_now)
         };
         if let Some(v) = target {
             super::perf::scroll("fix", a.upper(), v, a.page_size());
             a.set_value(v);
+        }
+        if reveal_now {
+            self.scroll.set_opacity(1.0);
+            super::perf::revealed();
         }
         true
     }
@@ -2352,10 +2390,15 @@ impl ThreadView {
 
     /// Show `conv`, doing as little as possible: new messages at the bottom
     /// are appended; anything else rebuilds (keeping the scroll position).
-    pub fn sync(self: &Rc<Self>, conv: &Conversation, route: &dyn Fn(i64) -> Option<SendRoute>) {
+    /// When `extras` is given, it is installed before bubbles are built so
+    /// reactions and quotes appear in one pass.
+    pub fn sync(
+        self: &Rc<Self>,
+        conv: &Conversation,
+        route: &dyn Fn(i64) -> Option<SendRoute>,
+        extras: Option<HashMap<i64, Extras>>,
+    ) {
         self.set_header(conv);
-        // Texts and calls, in time order.
-        let timeline = conv.messages.clone();
         let same = self.state.borrow().thread_id == Some(conv.thread_id)
             && self.widget.visible_child_name().as_deref() == Some("thread");
         let changed = self.state.borrow().thread_id != Some(conv.thread_id);
@@ -2379,12 +2422,15 @@ impl ThreadView {
                 self.reply_bar.set_visible(false);
                 self.typing_row.set_visible(false);
             }
+            if let Some(ex) = extras {
+                st.extras = ex;
+            }
             st.routes = conv.messages.iter().filter_map(|m| route(m.uid).map(|r| (m.uid, r))).collect();
         }
         if !same {
             let pending = {
                 let mut st = self.state.borrow_mut();
-                st.all = timeline.clone();
+                st.all = conv.messages.clone();
                 st.pending_find.take().filter(|(tid, _, _)| *tid == conv.thread_id)
             };
             match pending {
@@ -2395,6 +2441,7 @@ impl ThreadView {
             self.set_messages(false);
             return;
         }
+        let timeline = conv.messages.clone();
         let (rebuild, new_msgs) = {
             let st = self.state.borrow();
             let current: HashSet<i64> = timeline.iter().map(|m| m.uid).filter(|u| *u != 0).collect();
@@ -2448,14 +2495,11 @@ impl ThreadView {
         let was_pinned = self.state.borrow().pinned;
         self.state.borrow_mut().anchor_from_bottom = None;
         self.clear();
-        let (shown, hidden, routes) = {
+        let (shown, hidden, routes, more, loading, has_reveal) = {
             let st = self.state.borrow();
-            let shown: Vec<SmsMessage> = st.all[st.all.len().saturating_sub(st.window)..].to_vec();
-            (shown.clone(), st.all.len() - shown.len(), st.routes.clone())
-        };
-        let (more, loading) = {
-            let st = self.state.borrow();
-            (st.more_on_phone, st.loading_older)
+            let start = st.all.len().saturating_sub(st.window);
+            let shown = Rc::new(st.all[start..].to_vec());
+            (shown, start, st.routes.clone(), st.more_on_phone, st.loading_older, st.reveal.is_some())
         };
         if hidden > 0 || more {
             let btn = gtk::Button::with_label(&self.earlier_text(hidden));
@@ -2473,12 +2517,12 @@ impl ThreadView {
             self.state.borrow_mut().earlier = Some(btn);
         }
 
-        // Fresh opens build the newest few now and the rest in batches; an
-        // in-place rebuild builds everything (its scroll is restored at once).
+        // Fresh opens build the newest screenful now and the rest in idle
+        // batches above the viewport; an in-place rebuild builds everything.
         let first = if keep_scroll { shown.len() } else { FIRST_BATCH.min(shown.len()) };
         let split = shown.len() - first;
         let today = today();
-        let mut bubbles = Vec::new();
+        let mut bubbles = Vec::with_capacity(first);
         for i in split..shown.len() {
             let m = &shown[i];
             if let Some(line) = time_line(i.checked_sub(1).map(|j| &shown[j]), m, today) {
@@ -2502,17 +2546,20 @@ impl ThreadView {
             st.generation += 1;
             st.generation
         };
+        // Normal opens reveal immediately after the first screenful (no blank
+        // stall while older offscreen bubbles build above); search-match opens
+        // wait until the match itself is built.
+        let wait_for_batches = !keep_scroll && split > 0 && has_reveal;
         if split > 0 {
-            // A fresh open stays transparent until every batch is in, then
-            // appears at the bottom: no frame shows the chat shifting.
-            self.scroll.set_opacity(0.0);
+            if wait_for_batches {
+                self.scroll.set_opacity(0.0);
+            }
             self.state.borrow_mut().pinned = true;
-            self.build_older(Rc::new(shown), routes, split, generation, !keep_scroll);
+            self.build_older(shown, routes, split, generation, wait_for_batches);
         }
         self.widget.set_visible_child_name("thread");
         if !keep_scroll {
-            // With batches still to come, they reveal it when done.
-            if split == 0 {
+            if !wait_for_batches {
                 super::perf::built();
                 self.finish_open();
             }
@@ -2528,7 +2575,8 @@ impl ThreadView {
     }
 
     /// Add `shown[..upto]` above what is built, newest first, a batch per
-    /// idle callback, until done or the chat is rebuilt.
+    /// low-priority idle callback (after the first visible frame paints),
+    /// until done or the chat is rebuilt.
     fn build_older(
         self: &Rc<Self>,
         shown: Rc<Vec<SmsMessage>>,
@@ -2539,7 +2587,7 @@ impl ThreadView {
     ) {
         let weak = Rc::downgrade(self);
         let remaining = Cell::new(upto);
-        glib::idle_add_local(move || {
+        glib::idle_add_local_full(glib::Priority::LOW, move || {
             let Some(this) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
@@ -2563,7 +2611,7 @@ impl ThreadView {
                 this.messages_box.insert_child_after(w, anchor.as_ref());
                 anchor = Some(w.clone());
             };
-            let mut batch = Vec::new();
+            let mut batch = Vec::with_capacity(k - j);
             for i in j..k {
                 let m = &shown[i];
                 if let Some(line) = time_line(i.checked_sub(1).map(|x| &shown[x]), m, today) {
@@ -2584,15 +2632,17 @@ impl ThreadView {
                 super::perf::built();
                 this.finish_open();
             }
-            // Let the last batch be laid out before letting go of the anchor.
+            // Release the anchor right after the last batch's layout settles
+            // (so the user can scroll up immediately without being pulled back).
             let weak = Rc::downgrade(&this);
-            glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
+            glib::idle_add_local_full(glib::Priority::LOW, move || {
                 if let Some(this) = weak.upgrade() {
                     let mut st = this.state.borrow_mut();
                     if st.generation == generation {
                         st.anchor_from_bottom = None;
                     }
                 }
+                glib::ControlFlow::Break
             });
             glib::ControlFlow::Break
         });
@@ -2617,6 +2667,7 @@ impl ThreadView {
                 .filter_map(|(i, b)| {
                     conv.messages
                         .iter()
+                        .rev()
                         .find(|m| {
                             m.uid == b.message.uid
                                 && (m.attachments != b.message.attachments || route(m.uid) != b.route)
@@ -2675,11 +2726,13 @@ impl ThreadView {
     }
 
     /// Open at the newest message with no visible scroll: transparent until
-    /// laid out, then shown already at the bottom.
+    /// laid out, then shown already at the bottom (usually on the very first
+    /// frame via `apply_scroll_fix`, with a tick fallback before realization).
     fn reveal_at_bottom(self: &Rc<Self>) {
         {
             let mut st = self.state.borrow_mut();
             st.pinned = true;
+            st.scroll_fix_queued = true;
             if st.revealing {
                 return;
             }
@@ -2689,12 +2742,17 @@ impl ThreadView {
         let frames = Cell::new(0);
         let weak = Rc::downgrade(self);
         self.scroll.add_tick_callback(move |widget, _| {
+            if let Some(this) = weak.upgrade()
+                && !this.state.borrow().revealing
+            {
+                return glib::ControlFlow::Break; // already revealed in layout
+            }
             frames.set(frames.get() + 1);
             if frames.get() < 2 {
                 return glib::ControlFlow::Continue; // the first tick is before layout
             }
             let adj = widget.vadjustment();
-            adj.set_value(adj.upper() - adj.page_size());
+            adj.set_value((adj.upper() - adj.page_size()).max(adj.lower()));
             widget.set_opacity(1.0);
             super::perf::revealed();
             if let Some(this) = weak.upgrade() {
@@ -2963,11 +3021,14 @@ impl ThreadView {
         };
         let jump = self.jumper();
         let pinned = self.state.borrow().pinned;
+        let mut visual_changed = false;
         for b in bubbles {
             let e = self.state.borrow().extras.get(&b.message.uid).cloned();
-            b.set_extras(e.as_ref(), &self.actions, &jump);
+            if b.set_extras(e.as_ref(), &self.actions, &jump) {
+                visual_changed = true;
+            }
         }
-        if pinned {
+        if pinned && visual_changed {
             let adj = self.scroll.vadjustment();
             glib::idle_add_local_once(move || adj.set_value(adj.upper() - adj.page_size()));
         }

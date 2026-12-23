@@ -1373,10 +1373,10 @@ impl MessagesPage {
         let Some(tid) = i.m.active_thread() else {
             return;
         };
-        let Some(e) = i.m.gm_extras(tid, &i.store).remove(&uid).filter(|e| !e.msg_id.is_empty()) else {
+        let Some(msg_id) = i.m.gm_msg_id(tid, uid, &i.store) else {
             return;
         };
-        let Some(m) = i.m.index.get(tid).and_then(|c| c.messages.iter().find(|m| m.uid == uid)) else {
+        let Some(m) = i.m.index.get(tid).and_then(|c| c.messages.iter().rev().find(|m| m.uid == uid)) else {
             return;
         };
         let author = if m.msg_type == crate::core::models::MSG_TYPE_RECEIVED {
@@ -1385,7 +1385,7 @@ impl MessagesPage {
             "You".to_string()
         };
         let text = if m.body.is_empty() { "Picture".to_string() } else { m.body.clone() };
-        self.thread.start_reply(&e.msg_id, &author, &text);
+        self.thread.start_reply(&msg_id, &author, &text);
     }
 
     /// Reactions and quotes for the open chat, when it is `tid`.
@@ -2491,9 +2491,8 @@ impl MessagesPage {
         };
         self.list.select_thread(conv.thread_id);
         let _t = super::perf::span("updating the open chat");
-        self.thread.sync(conv, &|uid| i.m.route_of(uid));
-        drop(i);
-        self.show_extras(tid);
+        let extras = i.m.is_gm().then(|| i.m.gm_extras(tid, &i.store));
+        self.thread.sync(conv, &|uid| i.m.route_of(uid), extras);
     }
 
     /// After a chat opens: its typing line and whether older messages wait.

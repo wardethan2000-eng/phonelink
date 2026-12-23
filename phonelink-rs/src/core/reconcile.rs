@@ -14,9 +14,6 @@
 //!   `secondary_threads` and `remove` return sorted ids for determinism.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
-
-use regex::Regex;
 
 use super::models::{Conversation, SmsMessage};
 
@@ -25,9 +22,7 @@ pub type NameResolver<'a> = &'a dyn Fn(&[String], &str) -> String;
 
 /// Digits only (ASCII, like `contacts::normalize_phone` and the helper).
 fn normalize_phone(number: &str) -> String {
-    static NON_DIGIT: OnceLock<Regex> = OnceLock::new();
-    let re = NON_DIGIT.get_or_init(|| Regex::new(r"[^0-9]").expect("static regex"));
-    re.replace_all(number, "").into_owned()
+    number.chars().filter(char::is_ascii_digit).collect()
 }
 
 /// Last 10 characters (Python `s[-10:]` if `len(s) >= 10`, else `s`).

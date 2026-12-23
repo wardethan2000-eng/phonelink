@@ -26,12 +26,18 @@ use super::sync::{self, CatchUp};
 
 /// Where locally deleted conversations are remembered (`settings.json`).
 pub trait HiddenStore {
+    fn has_hidden(&self, _device_id: &str) -> bool {
+        true
+    }
     fn hidden_until(&self, device_id: &str, key: &str) -> i64;
     fn hide(&mut self, device_id: &str, key: &str, deleted_at: i64);
     fn unhide(&mut self, device_id: &str, key: &str);
 }
 
 impl HiddenStore for Settings {
+    fn has_hidden(&self, device_id: &str) -> bool {
+        self.has_hidden_conversations(device_id)
+    }
     fn hidden_until(&self, device_id: &str, key: &str) -> i64 {
         self.conversation_hidden_until(device_id, key)
     }
@@ -829,15 +835,19 @@ impl Messages {
     /// Conversations to show (locally deleted ones filtered out), newest first.
     pub fn visible(&self, hidden: &dyn HiddenStore) -> Vec<&Conversation> {
         let dev = self.device_id.as_deref().unwrap_or("");
-        let is_hidden = |c: &Conversation| {
-            let key = self.conversation_key(&c.addresses, &c.address, c.thread_id);
-            if key.is_empty() || dev.is_empty() {
-                return false;
-            }
-            let until = hidden.hidden_until(dev, &key);
-            until != 0 && c.sort_key() <= until
+        let mut v = if dev.is_empty() || !hidden.has_hidden(dev) {
+            self.index.visible(None)
+        } else {
+            let is_hidden = |c: &Conversation| {
+                let key = self.conversation_key(&c.addresses, &c.address, c.thread_id);
+                if key.is_empty() {
+                    return false;
+                }
+                let until = hidden.hidden_until(dev, &key);
+                until != 0 && c.sort_key() <= until
+            };
+            self.index.visible(Some(&is_hidden))
         };
-        let mut v = self.index.visible(Some(&is_hidden));
         if let Some(gm) = &self.gm {
             // The archive and the inbox are shown apart, as on the phone.
             v.retain(|c| gm.archived.contains(&c.thread_id) == gm.show_archived);
@@ -850,17 +860,20 @@ impl Messages {
     /// non-archived first (pinned, then newest), then archived (newest first).
     pub fn forward_chats(&self, hidden: &dyn HiddenStore) -> Vec<ForwardChat> {
         let dev = self.device_id.as_deref().unwrap_or("");
-        let is_hidden = |c: &Conversation| {
-            let key = self.conversation_key(&c.addresses, &c.address, c.thread_id);
-            if key.is_empty() || dev.is_empty() {
-                return false;
-            }
-            let until = hidden.hidden_until(dev, &key);
-            until != 0 && c.sort_key() <= until
+        let visible = if dev.is_empty() || !hidden.has_hidden(dev) {
+            self.index.visible(None)
+        } else {
+            let is_hidden = |c: &Conversation| {
+                let key = self.conversation_key(&c.addresses, &c.address, c.thread_id);
+                if key.is_empty() {
+                    return false;
+                }
+                let until = hidden.hidden_until(dev, &key);
+                until != 0 && c.sort_key() <= until
+            };
+            self.index.visible(Some(&is_hidden))
         };
-        let mut items: Vec<(bool, bool, i64, ForwardChat)> = self
-            .index
-            .visible(Some(&is_hidden))
+        let mut items: Vec<(bool, bool, i64, ForwardChat)> = visible
             .into_iter()
             .filter(|c| c.thread_id >= 0)
             .filter_map(|c| {
@@ -1851,7 +1864,7 @@ impl Messages {
                 gm.uids_sent_here.insert(uid);
             }
         }
-        let shown = self.index.get(primary).is_some_and(|c| c.messages.iter().any(|x| x.uid == uid));
+        let shown = self.index.get(primary).is_some_and(|c| c.messages.iter().rev().any(|x| x.uid == uid));
         if m.deleted {
             let Some(conv) = self.index.get_mut(primary).filter(|_| shown) else {
                 return Vec::new();
@@ -1867,7 +1880,9 @@ impl Messages {
             // A picture that was only a preview came again with its full
             // file (a new id): show that one.
             let fresh = super::gm::to_sms(m, thread_id, uid, &members, false).attachments;
-            if let Some(row) = self.index.get_mut(primary).and_then(|c| c.messages.iter_mut().find(|x| x.uid == uid)) {
+            if let Some(row) =
+                self.index.get_mut(primary).and_then(|c| c.messages.iter_mut().rev().find(|x| x.uid == uid))
+            {
                 let ids = |v: &[Attachment]| v.iter().map(|a| a.unique_identifier.clone()).collect::<Vec<_>>();
                 let from_google =
                     row.attachments.iter().all(|a| a.unique_identifier.starts_with(super::gm::GM_MEDIA_PREFIX));
@@ -1895,7 +1910,7 @@ impl Messages {
                 .collect();
             if !keys.is_empty()
                 && let Some(row) =
-                    self.index.get_mut(primary).and_then(|c| c.messages.iter_mut().find(|x| x.uid == uid))
+                    self.index.get_mut(primary).and_then(|c| c.messages.iter_mut().rev().find(|x| x.uid == uid))
             {
                 let mut keyed = false;
                 for att in row.attachments.iter_mut().filter(|a| !a.extra.contains_key(super::gm::GM_KEY)) {
@@ -2000,28 +2015,48 @@ impl Messages {
             .or_else(|| store.gm_id_for("conv", primary))
     }
 
+    /// Google message id for a single bubble `uid` in `primary` (O(1) lookup,
+    /// used when starting a reply without scanning the whole thread).
+    pub fn gm_msg_id(&self, primary: i64, uid: i64, store: &MessageStore) -> Option<String> {
+        let (gm, conv) = (self.gm.as_ref()?, self.index.get(primary)?);
+        if let Some(r) = gm.rich.get(&uid) {
+            return (!r.msg.is_empty()).then(|| r.msg.clone());
+        }
+        let msg = conv.messages.iter().rev().find(|m| m.uid == uid)?;
+        let msg_id = store.gm_id_for("msg", uid)?;
+        self.gm_conv_for_msg(primary, msg.thread_id, store).is_some().then_some(msg_id)
+    }
+
     /// Reactions and quotes for the bubbles of thread `primary`, by uid.
     pub fn gm_extras(&self, primary: i64, store: &MessageStore) -> HashMap<i64, super::rcs::Extras> {
         let (Some(gm), Some(conv)) = (&self.gm, self.index.get(primary)) else {
             return HashMap::new();
         };
         let name_of = |n: &str| resolve_name(&self.contact_map, n);
-        let mut out = HashMap::new();
+        // Check once whether `primary` has a known Google conversation id so
+        // cached messages don't repeat `gm_convs` per message.
+        let primary_has_conv = !self.gm_convs(primary).is_empty() || store.gm_id_for("conv", primary).is_some();
+        let mut thread_conv_ok: HashMap<i64, bool> = HashMap::new();
+        let mut out = HashMap::with_capacity(conv.messages.len());
         for m in &conv.messages {
             let Some(r) = gm.rich.get(&m.uid) else {
                 // Cached messages loaded from SQLite before `GmFetch` (or
                 // older than the newest page) already have their Google id
                 // saved in `gm_ids`: allow reacting and replying right away.
-                if let Some(msg_id) = store.gm_id_for("msg", m.uid)
-                    && self.gm_conv_for_msg(primary, m.thread_id, store).is_some()
-                {
-                    out.insert(m.uid, super::rcs::Extras { msg_id, reactions: Vec::new(), quote: None });
+                if let Some(msg_id) = store.gm_id_for("msg", m.uid) {
+                    let has_conv = primary_has_conv
+                        || *thread_conv_ok.entry(m.thread_id).or_insert_with(|| {
+                            gm.chats.contains_key(&m.thread_id) || store.gm_id_for("conv", m.thread_id).is_some()
+                        });
+                    if has_conv {
+                        out.insert(m.uid, super::rcs::Extras { msg_id, reactions: Vec::new(), quote: None });
+                    }
                 }
                 continue;
             };
             let quote = (!r.reply_to.is_empty()).then(|| {
                 let uid = store.gm_known("msg", &r.reply_to);
-                match uid.and_then(|u| conv.messages.iter().find(|q| q.uid == u)) {
+                match uid.and_then(|u| conv.messages.iter().rev().find(|q| q.uid == u)) {
                     Some(q) => super::rcs::Quote {
                         author: if q.msg_type == super::models::MSG_TYPE_RECEIVED {
                             name_of(&q.address)

@@ -23,9 +23,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
-use regex::Regex;
 use serde_json::Value;
 
 use crate::core::models::Conversation;
@@ -45,16 +43,10 @@ pub fn contact_photos_dir(home: &Path) -> PathBuf {
 
 // ── Phone / text helpers ───────────────────────────────────────────
 
-fn non_digit_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    // ASCII digits only, as the Google Messages helper does: a Unicode `\D`
-    // keeps "１" and other multi-byte digits, which then broke byte slicing.
-    RE.get_or_init(|| Regex::new(r"[^0-9]").expect("valid regex"))
-}
-
-/// Strip a phone number to digits only for comparison.
+/// Strip a phone number to ASCII digits only for comparison (as the Google
+/// Messages helper does: Unicode digits like "１" are dropped, not kept).
 pub fn normalize_phone(number: &str) -> String {
-    non_digit_re().replace_all(number, "").into_owned()
+    number.chars().filter(char::is_ascii_digit).collect()
 }
 
 fn is_format_char(c: char) -> bool {
