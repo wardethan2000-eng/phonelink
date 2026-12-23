@@ -192,11 +192,47 @@ impl GmLink {
             let mut s = self.state.borrow_mut();
             s.stopped = false;
             s.failures = 0;
+            if let Some(id) = s.restart.take() {
+                id.remove();
+            }
             if s.proc.is_some() {
                 return;
             }
         }
         self.spawn();
+    }
+
+    /// If the helper is waiting in restart backoff (e.g. after sleep or a
+    /// brief Wi-Fi drop), cancel the timer and reconnect immediately. Returns
+    /// true when a reconnect was kicked off.
+    pub fn wake(self: &Rc<Self>) -> bool {
+        let should_spawn = {
+            let mut s = self.state.borrow_mut();
+            if s.stopped || s.proc.is_some() {
+                false
+            } else {
+                if let Some(id) = s.restart.take() {
+                    id.remove();
+                }
+                s.failures = 0;
+                true
+            }
+        };
+        if should_spawn {
+            self.spawn();
+        }
+        should_spawn
+    }
+
+    /// Close stdin immediately on app shutdown so the helper disconnects and
+    /// releases its lock cleanly without waiting.
+    pub fn close_now(&self) {
+        let mut s = self.state.borrow_mut();
+        s.stopped = true;
+        if let Some(id) = s.restart.take() {
+            id.remove();
+        }
+        s.writer.borrow_mut().close();
     }
 
     /// Send a request built from its id. `done` gets the reply, or a

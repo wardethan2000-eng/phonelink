@@ -1,5 +1,7 @@
 //! Data models (port of `phonelink/models.py`).
 
+use std::sync::Arc;
+
 use chrono::{DateTime, Local, NaiveDate, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -159,7 +161,7 @@ pub struct Conversation {
     pub last_message: String,
     pub last_date: i64,
     pub is_read: bool,
-    pub messages: Vec<SmsMessage>,
+    pub messages: Arc<Vec<SmsMessage>>,
     /// Canonical participant-set key (in memory only; see `reconcile`).
     pub identity: String,
     /// Every phone thread id merged into this conversation.

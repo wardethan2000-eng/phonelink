@@ -1331,7 +1331,7 @@ impl Messages {
             .conversations
             .values()
             .filter(|c| c.last_date >= since_ms)
-            .flat_map(|c| &c.messages)
+            .flat_map(|c| c.messages.iter())
             .any(|m| m.date >= since_ms && body_matches(preview, &m.body))
     }
 
@@ -1445,7 +1445,7 @@ impl Messages {
             .index
             .conversations
             .values()
-            .flat_map(|c| &c.messages)
+            .flat_map(|c| c.messages.iter())
             .flat_map(|m| &m.attachments)
             .find(|a| a.unique_identifier == unique)?;
         let (media, key) = super::gm::gm_media(att)?;
@@ -1463,7 +1463,10 @@ impl Messages {
     ) -> Option<(i64, std::path::PathBuf)> {
         let dev = self.device_id.clone()?;
         for conv in self.index.conversations.values_mut() {
-            for msg in conv.messages.iter_mut() {
+            if !conv.messages.iter().any(|m| m.attachments.iter().any(|a| a.unique_identifier == unique)) {
+                continue;
+            }
+            for msg in std::sync::Arc::make_mut(&mut conv.messages).iter_mut() {
                 let Some(att) = msg.attachments.iter_mut().find(|a| a.unique_identifier == unique) else {
                     continue;
                 };
@@ -1491,7 +1494,14 @@ impl Messages {
         }
         let dev = self.device_id.clone()?;
         for conv in self.index.conversations.values_mut() {
-            for msg in conv.messages.iter_mut() {
+            if !conv
+                .messages
+                .iter()
+                .any(|m| m.attachments.iter().any(|a| attachments::is_image(a) && attachments::received_matches(a, file_name)))
+            {
+                continue;
+            }
+            for msg in std::sync::Arc::make_mut(&mut conv.messages).iter_mut() {
                 let Some(att) = msg
                     .attachments
                     .iter_mut()
@@ -1688,16 +1698,24 @@ impl Messages {
             return Vec::new();
         };
         let members = c.addresses();
-        // The phone's names for people the desktop has no name for.
+        // The phone's names for people the desktop has no name for: apply only
+        // this chat's members instead of re-scanning all of `gm.names` (O(N^2)
+        // on the ~290-chat connect burst).
+        let mut new_names = Vec::new();
         if let Some(gm) = self.gm.as_mut() {
             for m in c.members.iter().filter(|m| !m.name.is_empty() && !m.number.contains('@')) {
                 let norm = normalize_phone(&m.number);
                 if !norm.is_empty() {
-                    gm.names.insert(norm, m.name.clone());
+                    gm.names.insert(norm.clone(), m.name.clone());
+                    new_names.push((norm, m.name.clone()));
                 }
             }
         }
-        self.apply_gm_names();
+        for (norm, name) in new_names {
+            if resolve_name(&self.contact_map, &norm) == norm {
+                self.contact_map.insert(norm, name);
+            }
+        }
         if let Some(gm) = self.gm.as_mut() {
             gm.chats.insert(
                 thread_id,
@@ -1757,13 +1775,18 @@ impl Messages {
         let active = self.active == Some(primary);
         let mut out = vec![Effect::RefreshList];
         let merged = !self.index.secondary_threads(primary).is_empty();
+        let before = self
+            .index
+            .get(primary)
+            .map(|conv| (conv.display_name.clone(), conv.last_message.clone(), conv.last_date, conv.is_read));
         if let Some(conv) = self.index.get_mut(primary) {
             // Google's word on its own chat also wins over a newer preview that
             // no message here backs: a stray update once put another chat's text
             // on this row, and the newer-only rule kept it there for good.
-            let newest = conv.messages.iter().map(|m| m.date).max().unwrap_or(0);
-            let unbacked = !merged && newest <= c.last_ts_ms + 1000;
-            if (c.last_ts_ms >= conv.last_date || unbacked) && !c.preview.is_empty() {
+            let replace_preview = !c.preview.is_empty()
+                && (c.last_ts_ms >= conv.last_date
+                    || (!merged && conv.messages.iter().map(|m| m.date).max().unwrap_or(0) <= c.last_ts_ms + 1000));
+            if replace_preview {
                 conv.last_date = c.last_ts_ms;
                 conv.last_message = c.preview.clone();
             }
@@ -1779,7 +1802,16 @@ impl Messages {
         }
         self.gm_name(primary);
         if let Some(conv) = self.index.get(primary) {
-            store.upsert_conversation(&dev, conv);
+            let changed = !known
+                || before.is_none_or(|(name, msg, date, read)| {
+                    name != conv.display_name
+                        || msg != conv.last_message
+                        || date != conv.last_date
+                        || read != conv.is_read
+                });
+            if changed {
+                store.upsert_conversation(&dev, conv);
+            }
         }
         if active && self.gm.as_mut().is_some_and(|gm| gm.fetched.insert(primary)) {
             out.push(Effect::GmFetch { thread_id: primary });
@@ -1869,7 +1901,7 @@ impl Messages {
             let Some(conv) = self.index.get_mut(primary).filter(|_| shown) else {
                 return Vec::new();
             };
-            conv.messages.retain(|x| x.uid != uid);
+            std::sync::Arc::make_mut(&mut conv.messages).retain(|x| x.uid != uid);
             store.delete_message(&dev, uid);
             return if self.active == Some(primary) { vec![Effect::ShowThread(primary)] } else { Vec::new() };
         }
@@ -1880,26 +1912,28 @@ impl Messages {
             // A picture that was only a preview came again with its full
             // file (a new id): show that one.
             let fresh = super::gm::to_sms(m, thread_id, uid, &members, false).attachments;
-            if let Some(row) =
-                self.index.get_mut(primary).and_then(|c| c.messages.iter_mut().rev().find(|x| x.uid == uid))
+            let needs_att_update = !fresh.is_empty()
+                && m.attachments.iter().all(|a| !a.thumb)
+                && self.index.get(primary).and_then(|c| c.messages.iter().rev().find(|x| x.uid == uid)).is_some_and(
+                    |row| {
+                        row.attachments.iter().all(|a| a.unique_identifier.starts_with(super::gm::GM_MEDIA_PREFIX))
+                            && !row
+                                .attachments
+                                .iter()
+                                .map(|a| a.unique_identifier.as_str())
+                                .eq(fresh.iter().map(|a| a.unique_identifier.as_str()))
+                            && (row.attachments.len() == fresh.len() || row.attachments.is_empty())
+                    },
+                );
+            if needs_att_update
+                && let Some(row) = self
+                    .index
+                    .get_mut(primary)
+                    .and_then(|c| std::sync::Arc::make_mut(&mut c.messages).iter_mut().rev().find(|x| x.uid == uid))
             {
-                let ids = |v: &[Attachment]| v.iter().map(|a| a.unique_identifier.clone()).collect::<Vec<_>>();
-                let from_google =
-                    row.attachments.iter().all(|a| a.unique_identifier.starts_with(super::gm::GM_MEDIA_PREFIX));
-                // Never back from the full picture to a preview.
-                let full = m.attachments.iter().all(|a| !a.thumb);
-                // Or a row saved without its pictures (before they came
-                // through), or a photo now shown as Google's JPEG copy.
-                if !fresh.is_empty()
-                    && full
-                    && from_google
-                    && ids(&row.attachments) != ids(&fresh)
-                    && (row.attachments.len() == fresh.len() || row.attachments.is_empty())
-                {
-                    row.attachments = fresh;
-                    store.upsert_message(&dev, primary, row);
-                    changed = true;
-                }
+                row.attachments = fresh;
+                store.upsert_message(&dev, primary, row);
+                changed = true;
             }
             // Rows saved before keys were kept: take the phone's keys now.
             let keys: Vec<(String, String)> = m
@@ -1908,9 +1942,20 @@ impl Messages {
                 .filter(|a| !a.key.is_empty())
                 .map(|a| (format!("{}{}", super::gm::GM_MEDIA_PREFIX, a.id), a.key.clone()))
                 .collect();
-            if !keys.is_empty()
-                && let Some(row) =
-                    self.index.get_mut(primary).and_then(|c| c.messages.iter_mut().rev().find(|x| x.uid == uid))
+            let needs_keys = !keys.is_empty()
+                && self.index.get(primary).and_then(|c| c.messages.iter().rev().find(|x| x.uid == uid)).is_some_and(
+                    |row| {
+                        row.attachments.iter().any(|a| {
+                            !a.extra.contains_key(super::gm::GM_KEY)
+                                && keys.iter().any(|(u, _)| *u == a.unique_identifier)
+                        })
+                    },
+                );
+            if needs_keys
+                && let Some(row) = self
+                    .index
+                    .get_mut(primary)
+                    .and_then(|c| std::sync::Arc::make_mut(&mut c.messages).iter_mut().rev().find(|x| x.uid == uid))
             {
                 let mut keyed = false;
                 for att in row.attachments.iter_mut().filter(|a| !a.extra.contains_key(super::gm::GM_KEY)) {
@@ -2038,7 +2083,7 @@ impl Messages {
         let primary_has_conv = !self.gm_convs(primary).is_empty() || store.gm_id_for("conv", primary).is_some();
         let mut thread_conv_ok: HashMap<i64, bool> = HashMap::new();
         let mut out = HashMap::with_capacity(conv.messages.len());
-        for m in &conv.messages {
+        for m in conv.messages.iter() {
             let Some(r) = gm.rich.get(&m.uid) else {
                 // Cached messages loaded from SQLite before `GmFetch` (or
                 // older than the newest page) already have their Google id
@@ -3881,7 +3926,7 @@ mod tests {
             assert!(
                 saved
                     .values()
-                    .flat_map(|c| &c.messages)
+                    .flat_map(|c| c.messages.iter())
                     .any(|x| { x.attachments.iter().any(|a| a.unique_identifier == "gm:full") })
             );
             // A late copy of the preview doesn't take its place again.

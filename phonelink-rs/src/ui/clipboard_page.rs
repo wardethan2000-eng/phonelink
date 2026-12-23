@@ -115,10 +115,34 @@ impl ClipboardPage {
                 super::clear_list_box(&this.list_box);
             }
         });
+        if let Some(display) = gtk::gdk::Display::default() {
+            let weak = Rc::downgrade(&this);
+            display.clipboard().connect_changed(move |_| {
+                if let Some(this) = weak.upgrade()
+                    && this.device.borrow().is_some()
+                {
+                    this.read_desktop(Source::Synced);
+                }
+            });
+        }
+        let weak = Rc::downgrade(&this);
+        this.widget.connect_map(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.sync_polling();
+            }
+        });
+        let weak = Rc::downgrade(&this);
+        this.widget.connect_unmap(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.stop_polling();
+            }
+        });
         this
     }
 
-    /// Poll only while a phone is connected.
+    /// Watch clipboard changes while a phone is connected; only run the
+    /// fallback timer while the Clipboard tab is actually visible so the app
+    /// doesn't wake every 2 seconds while minimized or on another tab.
     pub fn set_device(self: &Rc<Self>, client: &Client, device: Option<&Device>) {
         let dev = device.filter(|d| d.reachable).map(|d| (client.clone(), d.id.clone()));
         let was = self.device.borrow().as_ref().map(|(_, id)| id.clone());
@@ -127,19 +151,42 @@ impl ClipboardPage {
         if was == now {
             return;
         }
-        if let Some(id) = self.poll.borrow_mut().take() {
-            id.remove();
-        }
+        self.stop_polling();
         self.history.borrow_mut().stop();
         if now.is_none() {
             self.widget.set_visible_child_name("status");
             return;
         }
         self.widget.set_visible_child_name("content");
+        if self.widget.is_mapped() {
+            self.sync_polling();
+        } else {
+            self.read_desktop(Source::Synced);
+        }
+    }
+
+    fn stop_polling(&self) {
+        if let Some(id) = self.poll.borrow_mut().take() {
+            id.remove();
+        }
+    }
+
+    fn sync_polling(self: &Rc<Self>) {
+        if self.device.borrow().is_none() || !self.widget.is_mapped() {
+            self.stop_polling();
+            return;
+        }
         self.read_desktop(Source::Synced);
+        if self.poll.borrow().is_some() {
+            return;
+        }
         let weak = Rc::downgrade(self);
         let id = glib::timeout_add_seconds_local(clipboard::POLL_SECONDS, move || {
             let Some(this) = weak.upgrade() else { return glib::ControlFlow::Break };
+            if !this.widget.is_mapped() || this.device.borrow().is_none() {
+                this.poll.borrow_mut().take();
+                return glib::ControlFlow::Break;
+            }
             this.read_desktop(Source::Synced);
             glib::ControlFlow::Continue
         });

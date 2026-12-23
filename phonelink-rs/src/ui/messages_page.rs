@@ -136,6 +136,8 @@ struct Inner {
     typing_timer: Option<glib::SourceId>,
     /// Ends the calls button's ringing when it runs out.
     calls_timer: Option<glib::SourceId>,
+    /// Last monotonic time we nudged Google Messages on wake / window show.
+    last_gm_catchup: f64,
 }
 
 impl Inner {
@@ -312,6 +314,7 @@ impl MessagesPage {
                 gm_draining: false,
                 typing_timer: None,
                 calls_timer: None,
+                last_gm_catchup: -1e9,
             }),
         });
         *download_target.borrow_mut() = Rc::downgrade(&this);
@@ -2450,10 +2453,44 @@ impl MessagesPage {
     /// reconnect), at most once per `min_interval` seconds.
     pub fn catch_up(self: &Rc<Self>, min_interval: f64) {
         if self.inner.borrow().m.is_gm() {
+            let t = now();
+            {
+                let mut i = self.inner.borrow_mut();
+                if t - i.last_gm_catchup < min_interval {
+                    return;
+                }
+                i.last_gm_catchup = t;
+            }
+            let Some(gm) = self.gm.borrow().clone() else {
+                return;
+            };
+            if gm.wake() {
+                // Reconnecting fresh will replay the full conversation list.
+                return;
+            }
+            if gm.is_running() {
+                if gm.supports("list") {
+                    gm.request(crate::core::gm::list_request, |r| {
+                        if !r.ok {
+                            log::info!("Google Messages refresh: {} {}", r.error, r.message);
+                        }
+                    });
+                }
+                if let Some(tid) = self.inner.borrow().m.active_thread().filter(|&t| t >= 0) {
+                    self.gm_fetch(tid);
+                }
+            }
             return;
         }
         self.inner.borrow_mut().m.catch_up.catch_up(now(), sync::CATCH_UP_DELAY_SECONDS, min_interval);
         self.reschedule();
+    }
+
+    /// Cleanly close the helper pipe when PhoneRelay quits.
+    pub fn shutdown(&self) {
+        if let Some(gm) = self.gm.borrow().as_ref() {
+            gm.close_now();
+        }
     }
 
     /// Judge texting notifications once they're old enough.

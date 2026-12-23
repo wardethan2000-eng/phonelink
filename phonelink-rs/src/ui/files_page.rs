@@ -75,6 +75,12 @@ struct State {
     /// Bumped by every new photo scan / directory listing; older results
     /// are dropped.
     photo_generation: u64,
+    /// Bumped when thumbnails are cleared or a new thumbnail pass starts;
+    /// older decode batches drop cleanly without cancelling a photo rescan.
+    thumb_generation: u64,
+    thumbs_loading: bool,
+    /// Deferred release of decoded photo textures after leaving Recent Photos.
+    thumb_release: Option<glib::SourceId>,
     dir_generation: u64,
     tiles: Vec<Tile>,
     /// The last scan, newest first.
@@ -139,6 +145,10 @@ pub struct FilesPage {
 /// A look or a rescan running this long is taken as stuck on a stalled
 /// sftp link; another may start.
 const STALLED_SECONDS: f64 = 60.0;
+
+/// How long Recent Photos can stay hidden before its decoded thumbnail
+/// textures are released (they reload from the local disk cache on return).
+const THUMB_RELEASE_SECONDS: u32 = 15;
 
 /// The Recent Photos folders, watched from before they are read, and the
 /// pictures in them; `fresh` reads them from the phone, past sshfs's cache.
@@ -491,13 +501,26 @@ impl FilesPage {
         let weak = Rc::downgrade(&this);
         this.widget.connect_map(move |_| {
             if let Some(this) = weak.upgrade() {
+                this.ensure_thumbnails();
                 this.look_for_changes();
+            }
+        });
+        let weak = Rc::downgrade(&this);
+        this.widget.connect_unmap(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.schedule_thumb_release();
             }
         });
         let weak = Rc::downgrade(&this);
         this.view_stack.connect_visible_child_name_notify(move |_| {
             if let Some(this) = weak.upgrade() {
-                this.photo_actions.set_visible(this.showing_photos());
+                let photos = this.showing_photos();
+                this.photo_actions.set_visible(photos);
+                if photos {
+                    this.ensure_thumbnails();
+                } else {
+                    this.schedule_thumb_release();
+                }
             }
         });
         let weak = Rc::downgrade(&this);
@@ -1205,11 +1228,13 @@ impl FilesPage {
     /// the selection and the thumbnails already decoded.
     fn render_photos(self: &Rc<Self>) {
         let (as_list, oldest_first, by_day) = self.settings.borrow().photos_view();
-        let (photos, selected, generation) = {
+        let (photos, selected) = {
             let mut s = self.state.borrow_mut();
+            s.thumb_generation += 1;
+            s.thumbs_loading = false;
             let selected: HashSet<PathBuf> = s.tiles.iter().filter(|t| t.selected).map(|t| t.path.clone()).collect();
             s.tiles.clear();
-            (files::ordered_photos(&s.photos, oldest_first), selected, s.photo_generation)
+            (files::ordered_photos(&s.photos, oldest_first), selected)
         };
         while let Some(c) = self.photo_sections.first_child() {
             self.photo_sections.remove(&c);
@@ -1222,7 +1247,7 @@ impl FilesPage {
         } else {
             vec![((0, 0), (0..photos.len()).collect())]
         };
-        let mut missing = Vec::new();
+        let mut missing_count = 0usize;
         for (n, (_, ids)) in groups.iter().enumerate() {
             if by_day {
                 let heading = gtk::Label::new(Some(&day_heading(photos[ids[0]].modified)));
@@ -1267,39 +1292,99 @@ impl FilesPage {
                     tile.picture.set_paintable(Some(tex));
                     tile.stack.set_visible_child_name("image");
                 } else {
-                    missing.push(photo.clone());
+                    missing_count += 1;
                 }
                 flow.append(&tile.child);
                 self.state.borrow_mut().tiles.push(tile);
             }
         }
         let total = photos.len();
-        if missing.is_empty() {
+        if missing_count == 0 {
             self.photo_status.set_label(&format!("{total} photos"));
             self.update_selection_buttons();
             return;
         }
         self.photo_status.set_label(&format!("Loading {total} photos…"));
         self.update_selection_buttons();
-        // Decode only once the tab is on screen: 18 thumbnails held ~7 MB
-        // from startup even when Files was never opened (heaptrack,
-        // 2026-11-06).
-        if self.widget.is_mapped() {
-            self.load_thumbnails(generation, missing, total);
+        // Decode only once Recent Photos is actually on screen: thumbnails
+        // held tens of MB even when Files was never opened or long left.
+        self.ensure_thumbnails();
+    }
+
+    fn photos_visible(&self) -> bool {
+        self.widget.is_mapped() && self.showing_photos()
+    }
+
+    fn cancel_thumb_release(&self) {
+        if let Some(id) = self.state.borrow_mut().thumb_release.take() {
+            id.remove();
+        }
+    }
+
+    fn schedule_thumb_release(self: &Rc<Self>) {
+        if self.photos_visible() {
+            return;
+        }
+        let mut s = self.state.borrow_mut();
+        if s.thumb_release.is_some() || (s.thumbs.is_empty() && !s.thumbs_loading) {
             return;
         }
         let weak = Rc::downgrade(self);
-        let handler: Rc<RefCell<Option<glib::SignalHandlerId>>> = Rc::default();
-        let h = handler.clone();
-        let id = self.widget.connect_map(move |w| {
-            if let Some(id) = h.borrow_mut().take() {
-                w.disconnect(id);
+        s.thumb_release = Some(glib::timeout_add_seconds_local_once(THUMB_RELEASE_SECONDS, move || {
+            let Some(this) = weak.upgrade() else { return };
+            this.state.borrow_mut().thumb_release = None;
+            if !this.photos_visible() {
+                this.release_thumbnails();
             }
-            if let Some(this) = weak.upgrade() {
-                this.load_thumbnails(generation, missing.clone(), total);
+        }));
+    }
+
+    fn release_thumbnails(&self) {
+        let mut s = self.state.borrow_mut();
+        s.thumb_generation += 1;
+        s.thumbs_loading = false;
+        if s.thumbs.is_empty() {
+            return;
+        }
+        s.thumbs.clear();
+        s.thumbs.shrink_to_fit();
+        for tile in &s.tiles {
+            tile.picture.set_paintable(None::<&gdk::Paintable>);
+            tile.stack.set_visible_child_name("placeholder");
+        }
+    }
+
+    fn ensure_thumbnails(self: &Rc<Self>) {
+        if !self.photos_visible() {
+            return;
+        }
+        self.cancel_thumb_release();
+        let (generation, missing, total) = {
+            let mut s = self.state.borrow_mut();
+            if s.thumbs_loading || s.tiles.is_empty() || s.photos.is_empty() {
+                return;
             }
-        });
-        *handler.borrow_mut() = Some(id);
+            let by_path: HashMap<&Path, &Photo> = s.photos.iter().map(|p| (p.path.as_path(), p)).collect();
+            let missing: Vec<Photo> = s
+                .tiles
+                .iter()
+                .filter(|t| !s.thumbs.contains_key(&t.path))
+                .filter_map(|t| by_path.get(t.path.as_path()).copied().cloned())
+                .collect();
+            if missing.is_empty() {
+                return;
+            }
+            s.thumb_generation += 1;
+            s.thumbs_loading = true;
+            (s.thumb_generation, missing, s.photos.len())
+        };
+        let have = total.saturating_sub(missing.len());
+        if have > 0 {
+            self.photo_status.set_label(&format!("Loading {have}/{total} photos…"));
+        } else {
+            self.photo_status.set_label(&format!("Loading {total} photos…"));
+        }
+        self.load_thumbnails(generation, missing, total);
     }
 
     /// Clicks on a tile or row: one toggles it (unless that press became a
@@ -1441,7 +1526,7 @@ impl FilesPage {
         let dir = thumbs::cache_dir();
         glib::spawn_future_local(async move {
             let count = photos.len();
-            let alive = |w: &std::rc::Weak<Self>| w.upgrade().filter(|t| t.state.borrow().photo_generation == generation);
+            let alive = |w: &std::rc::Weak<Self>| w.upgrade().filter(|t| t.state.borrow().thumb_generation == generation);
             let mut start = 0;
             while start < count {
                 if alive(&weak).is_none() {
@@ -1479,6 +1564,7 @@ impl FilesPage {
                 start = end;
             }
             if let Some(this) = alive(&weak) {
+                this.state.borrow_mut().thumbs_loading = false;
                 this.photo_status.set_label(&format!("{total} photos"));
                 this.update_selection_buttons();
             }

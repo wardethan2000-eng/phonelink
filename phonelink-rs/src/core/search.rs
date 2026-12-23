@@ -300,7 +300,7 @@ mod tests {
         let mut c = Conversation::new(thread_id);
         c.address = address.into();
         c.addresses = vec![address.into()];
-        c.messages = msgs;
+        c.messages = std::sync::Arc::new(msgs);
         c
     }
 
@@ -358,7 +358,7 @@ mod tests {
         let mut c = conv(1, "+1", vec![msg(1, 1, "apple")]);
         let mut idx = SearchIndex::default();
         assert!(idx.search([&c], "banana").is_empty());
-        c.messages.push(msg(2, 2, "banana bread"));
+        std::sync::Arc::make_mut(&mut c.messages).push(msg(2, 2, "banana bread"));
         assert_eq!(idx.search([&c], "banana")[&1].uid, 2);
     }
 

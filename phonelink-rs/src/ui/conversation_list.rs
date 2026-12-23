@@ -131,13 +131,32 @@ fn display_text(c: &Conversation) -> String {
     }
 }
 
+/// Pre-parsed sidebar search query (folded once per update instead of per row).
+struct SearchQuery<'a> {
+    raw: &'a str,
+    folded: Option<String>,
+    digits: Option<String>,
+}
+
+impl<'a> SearchQuery<'a> {
+    fn new(raw: &'a str) -> Self {
+        Self { raw, folded: search::fold_query(raw), digits: search::digits_query(raw) }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.raw.trim().is_empty()
+    }
+}
+
 /// What a row shows; compared to skip no-op updates.
 #[derive(Clone, PartialEq)]
 struct Summary {
     name: String,
+    folded_name: Option<String>,
     address: String,
-    /// Every member's number, for number-like searches.
-    addresses: Vec<String>,
+    address_lower: String,
+    /// Normalized digits of every member's number, precomputed for search.
+    normalized_addresses: Vec<String>,
     time: String,
     preview: String,
     last_message: String,
@@ -150,12 +169,18 @@ struct Summary {
 
 impl Summary {
     fn of(c: &Conversation, flags: ChatFlags, now: chrono::DateTime<chrono::Local>) -> Self {
+        let name = display_text(c);
+        let folded_name = search::fold_query(&name);
+        let address_lower = c.address.to_lowercase();
+        let normalized_addresses = c.addresses.iter().map(|a| crate::core::contacts::normalize_phone(a)).collect();
         Self {
             pinned: flags.pinned,
             muted: flags.muted,
-            name: display_text(c),
+            name,
+            folded_name,
             address: c.address.clone(),
-            addresses: c.addresses.clone(),
+            address_lower,
+            normalized_addresses,
             time: c.time_label_at(now),
             preview: c.preview(),
             last_message: c.last_message.clone(),
@@ -165,23 +190,23 @@ impl Summary {
     }
 
     /// Matches by name or number (message text is [`Hit`]s).
-    fn matches(&self, needle: &str) -> bool {
-        let Some(q) = search::fold_query(needle) else {
+    fn matches(&self, query: &SearchQuery<'_>) -> bool {
+        let Some(q) = query.folded.as_deref() else {
             return true;
         };
-        search::fold_query(&self.name).is_some_and(|n| n.contains(&q))
-            || self.address.to_lowercase().contains(&q)
-            || search::number_matches(&self.addresses, needle)
+        self.folded_name.as_deref().is_some_and(|n| n.contains(q))
+            || self.address_lower.contains(q)
+            || query.digits.as_deref().is_some_and(|d| self.normalized_addresses.iter().any(|a| a.contains(d)))
     }
 }
 
-/// Whether a row shows while searching for `needle`, and the message hit it
+/// Whether a row shows while searching for `query`, and the message hit it
 /// shows instead of its preview (only when the name or number didn't match).
-fn search_view<'a>(summary: &Summary, needle: &str, hit: Option<&'a Hit>) -> (bool, Option<&'a Hit>) {
-    if needle.trim().is_empty() {
+fn search_view<'a>(summary: &Summary, query: &SearchQuery<'_>, hit: Option<&'a Hit>) -> (bool, Option<&'a Hit>) {
+    if query.is_empty() {
         return (true, None);
     }
-    if summary.matches(needle) {
+    if summary.matches(query) {
         return (true, None);
     }
     (hit.is_some(), hit)
@@ -267,14 +292,14 @@ impl Row {
 
     /// Show or hide the row for a search, with the matching text in place of
     /// the preview when the match is in a message.
-    fn apply_search(&mut self, needle: &str, hit: Option<&Hit>) {
-        if needle.trim().is_empty() && self.showing_hit.is_none() {
+    fn apply_search(&mut self, query: &SearchQuery<'_>, hit: Option<&Hit>) {
+        if query.is_empty() && self.showing_hit.is_none() {
             if !self.row.is_visible() {
                 self.row.set_visible(true);
             }
             return;
         }
-        let (visible, hit) = search_view(&self.summary, needle, hit);
+        let (visible, hit) = search_view(&self.summary, query, hit);
         if self.row.is_visible() != visible {
             self.row.set_visible(visible);
         }
@@ -1065,6 +1090,7 @@ impl ConversationList {
         } else {
             self.listbox.set_placeholder(None::<&gtk::Widget>);
         }
+        let query = SearchQuery::new(needle);
         {
             let mut guard = self.state.borrow_mut();
             let st = &mut *guard;
@@ -1072,7 +1098,7 @@ impl ConversationList {
             // The old hits are for other text; the page sends new ones.
             st.hits.clear();
             for row in st.rows.values_mut() {
-                row.apply_search(needle, None);
+                row.apply_search(&query, None);
             }
         }
         self.update_suggestions();
@@ -1085,6 +1111,7 @@ impl ConversationList {
 
     /// Message-text matches for `needle`; ignored if the search has moved on.
     pub fn set_hits(&self, needle: &str, hits: HashMap<i64, Hit>) {
+        let query = SearchQuery::new(needle);
         let mut guard = self.state.borrow_mut();
         let st = &mut *guard;
         if st.search != needle {
@@ -1092,7 +1119,7 @@ impl ConversationList {
         }
         st.hits = hits;
         for (tid, row) in st.rows.iter_mut() {
-            row.apply_search(needle, st.hits.get(tid));
+            row.apply_search(&query, st.hits.get(tid));
         }
     }
 
@@ -1141,6 +1168,8 @@ impl ConversationList {
             .collect();
 
         let now = chrono::Local::now();
+        let search_text = st.search.clone();
+        let query = SearchQuery::new(&search_text);
         let mut budget = if st.rows.is_empty() { FIRST_ROWS } else { MORE_ROWS };
         let mut pending = false;
         let mut pos = 0usize;
@@ -1186,7 +1215,7 @@ impl ConversationList {
             }
             let hit = st.hits.get(&tid);
             if let Some(row) = st.rows.get_mut(&tid) {
-                row.apply_search(&st.search, hit);
+                row.apply_search(&query, hit);
             }
             pos += 1;
         }

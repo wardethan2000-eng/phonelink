@@ -445,6 +445,7 @@ impl Window {
                 w.set_visible(false);
                 return glib::Propagation::Stop;
             }
+            this.messages.shutdown();
             glib::Propagation::Proceed
         });
         this.start();
@@ -489,6 +490,7 @@ impl Window {
                     this.save_window_state();
                 }
                 this.quitting.set(true);
+                this.messages.shutdown();
                 this.tray.borrow_mut().take();
             }
             if let Some(app) = app_weak.upgrade() {

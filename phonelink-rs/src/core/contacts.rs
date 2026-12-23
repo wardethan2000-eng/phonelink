@@ -855,7 +855,7 @@ pub fn build_body_to_address_map<'a>(
 ) -> BodyToAddr {
     let mut map = BodyToAddr::default();
     for conv in conversations {
-        for msg in &conv.messages {
+        for msg in conv.messages.iter() {
             if msg.msg_type == 1 && !msg.body.is_empty() {
                 map.insert(msg.body.trim().to_string(), conv.address.clone());
             }

@@ -501,6 +501,10 @@ pub fn set_active_request(id: u64) -> String {
     json!({ "id": id, "op": "set_active" }).to_string()
 }
 
+pub fn list_request(id: u64) -> String {
+    json!({ "id": id, "op": "list" }).to_string()
+}
+
 /// The device id the Messages tab keeps Google Messages rows under.
 pub fn device_id(me: &[String]) -> Option<String> {
     me.first().map(|k| format!("gm:{k}"))

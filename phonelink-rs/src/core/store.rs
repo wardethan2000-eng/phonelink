@@ -817,7 +817,7 @@ impl MessageStore {
                     ..Default::default()
                 }
             });
-            conv.messages.push(msg);
+            std::sync::Arc::make_mut(&mut conv.messages).push(msg);
         }
         Ok(convs)
     }

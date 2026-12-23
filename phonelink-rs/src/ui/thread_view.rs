@@ -21,7 +21,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use gtk::gdk_pixbuf::Pixbuf;
 use gtk::prelude::*;
@@ -1295,8 +1295,8 @@ struct Draft {
 struct State {
     thread_id: Option<i64>,
     window: usize,
-    /// The whole thread, oldest first.
-    all: Vec<SmsMessage>,
+    /// The whole thread, oldest first (shared with `Conversation`, zero-copy).
+    all: Arc<Vec<SmsMessage>>,
     /// How each message sent from this app left it.
     routes: std::collections::HashMap<i64, SendRoute>,
     rendered: HashSet<i64>,
@@ -2615,7 +2615,7 @@ impl ThreadView {
         if !same {
             let pending = {
                 let mut st = self.state.borrow_mut();
-                st.all = conv.messages.clone();
+                st.all = Arc::clone(&conv.messages);
                 st.pending_find.take().filter(|(tid, _, _)| *tid == conv.thread_id)
             };
             match pending {
@@ -2626,7 +2626,7 @@ impl ThreadView {
             self.set_messages(false);
             return;
         }
-        let timeline = conv.messages.clone();
+        let timeline = Arc::clone(&conv.messages);
         let (rebuild, new_msgs) = {
             let st = self.state.borrow();
             let current: HashSet<i64> = timeline.iter().map(|m| m.uid).filter(|u| *u != 0).collect();
@@ -2841,7 +2841,7 @@ impl ThreadView {
         }
         {
             let mut st = self.state.borrow_mut();
-            st.all = conv.messages.clone();
+            st.all = Arc::clone(&conv.messages);
             st.routes = conv.messages.iter().filter_map(|m| route(m.uid).map(|r| (m.uid, r))).collect();
         }
         let changed: Vec<(usize, SmsMessage)> = {

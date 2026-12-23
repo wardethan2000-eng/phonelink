@@ -342,7 +342,7 @@ impl ConversationIndex {
         let body_for_latest = msg.body.clone();
         let mut message_added = false;
         if msg.uid != 0 && conv.messages.iter().all(|m| m.uid != msg.uid) {
-            conv.messages.push(msg);
+            std::sync::Arc::make_mut(&mut conv.messages).push(msg);
             message_added = true;
         }
 
@@ -438,10 +438,12 @@ impl ConversationIndex {
         } else {
             other.thread_ids.clone()
         };
-        for m in other.messages {
+        let other_msgs = std::sync::Arc::unwrap_or_clone(other.messages);
+        let prim_msgs = std::sync::Arc::make_mut(&mut primary.messages);
+        for m in other_msgs {
             if m.uid != 0 && !existing.contains(&m.uid) {
                 existing.insert(m.uid);
-                primary.messages.push(m);
+                prim_msgs.push(m);
             }
         }
         for tid in other_threads {
@@ -686,7 +688,7 @@ mod tests {
             last_date: 100,
             last_message: "a".into(),
             is_read: true,
-            messages: vec![SmsMessage { uid: 1, date: 100, thread_id: 10, ..Default::default() }],
+            messages: std::sync::Arc::new(vec![SmsMessage { uid: 1, date: 100, thread_id: 10, ..Default::default() }]),
             ..Default::default()
         });
         idx.register(Conversation {
@@ -696,7 +698,7 @@ mod tests {
             last_date: 200,
             last_message: "b".into(),
             is_read: false,
-            messages: vec![SmsMessage { uid: 2, date: 200, thread_id: 20, ..Default::default() }],
+            messages: std::sync::Arc::new(vec![SmsMessage { uid: 2, date: 200, thread_id: 20, ..Default::default() }]),
             ..Default::default()
         });
         assert_eq!(idx.conversations.len(), 1);
