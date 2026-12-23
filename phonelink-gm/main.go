@@ -385,6 +385,20 @@ func (l *link) listAll(ctx context.Context) ([]*gmproto.Conversation, error) {
 	return convs, nil
 }
 
+// deleteTargetNumber picks the participant number Google's DeleteConversation
+// API expects, safely handling self-chats where others(conv) is empty.
+func deleteTargetNumber(conv *gmproto.Conversation) string {
+	if os := others(conv); len(os) > 0 {
+		return os[0]
+	}
+	for _, p := range conv.GetParticipants() {
+		if n := participantNumber(p); n != "" {
+			return n
+		}
+	}
+	return ""
+}
+
 // deleteChats deletes (or, dry, finds) each chat key's conversation. find
 // is asked first; refetch is called once if a chat isn't found.
 func deleteChats(ctx context.Context, cli *libgm.Client, keys []string, dry bool, find func() []*gmproto.Conversation, refetch func()) result {
@@ -405,7 +419,7 @@ func deleteChats(ctx context.Context, cli *libgm.Client, keys []string, dry bool
 			r.OK, r.ConversationID = true, conv.GetConversationID()
 		default:
 			r.ConversationID = conv.GetConversationID()
-			if err := cli.DeleteConversation(ctx, conv.GetConversationID(), others(conv)[0]); err != nil {
+			if err := cli.DeleteConversation(ctx, conv.GetConversationID(), deleteTargetNumber(conv)); err != nil {
 				r.Error, r.Message = "delete_failed", err.Error()
 			} else {
 				r.OK = true

@@ -167,6 +167,9 @@ menubutton.calls-ringing image { animation: calls-ring 1s ease-in-out infinite; 
 .forward-preview { padding: 8px 10px; border-radius: 10px; background-color: alpha(currentColor, 0.06); }
 .forward-thumb { border-radius: 8px; }
 .forward-check { color: @accent_color; }
+.video-placeholder { border-radius: 12px; background-color: alpha(currentColor, 0.12); min-width: 280px; min-height: 160px; }
+.video-placeholder:hover { background-color: alpha(currentColor, 0.18); }
+.audio-placeholder { padding: 4px 10px; border-radius: 9999px; background-color: alpha(currentColor, 0.08); }
 ";
 
 fn load_css() {
@@ -193,9 +196,12 @@ pub fn app_css() -> String {
 const DEFAULT_RENDERER: &str = "cairo";
 
 /// A picture's header size, only when it is safe to decode
-/// (`attachments::safe_image_size`). Reads the header, not the pixels.
+/// (`attachments::safe_image_size`). Uses a fast pure-Rust header reader for
+/// common formats so it doesn't spawn sandboxed loaders on the main thread,
+/// falling back to `Pixbuf::file_info` for exotic formats.
 pub(crate) fn decodable_image(path: &std::path::Path) -> Option<(i32, i32)> {
-    let (_, w, h) = gtk::gdk_pixbuf::Pixbuf::file_info(path)?;
+    let (w, h) = crate::core::attachments::image_dimensions_from_file(path)
+        .or_else(|| gtk::gdk_pixbuf::Pixbuf::file_info(path).map(|(_, w, h)| (w, h)))?;
     if crate::core::attachments::safe_image_size(w, h) {
         Some((w, h))
     } else {
@@ -226,6 +232,16 @@ pub fn run() -> glib::ExitCode {
         &crate::core::settings::home_dir(),
         std::env::var_os("XDG_CACHE_HOME").map(std::path::PathBuf::from),
     );
+    // Keep the full-size attachment cache from growing without bound, off the
+    // main thread so startup is unaffected.
+    std::thread::spawn(|| {
+        let dir = crate::core::attachments::full_cache_dir();
+        let removed =
+            crate::core::attachments::prune_cache_in(&dir, crate::core::attachments::FULL_CACHE_MAX_BYTES);
+        if removed > 0 {
+            log::info!("pruned {removed} old cached attachments");
+        }
+    });
     let app = adw::Application::builder().application_id(APPLICATION_ID).build();
     app.connect_startup(|_| load_css());
     app.connect_activate(|app| {

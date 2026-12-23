@@ -119,12 +119,30 @@ fn preview_card(item: &ForwardItem) -> gtk::Box {
                 && let Some(p) = local_path.as_deref()
                 && super::decodable_image(p).is_some()
             {
-                let picture = gtk::Picture::for_filename(p);
+                let picture = gtk::Picture::new();
                 picture.set_can_shrink(true);
                 picture.set_content_fit(gtk::ContentFit::Cover);
                 picture.set_overflow(gtk::Overflow::Hidden);
                 picture.add_css_class("forward-thumb");
                 picture.set_size_request(44, 44);
+                let pic_weak = picture.downgrade();
+                let decode_path = p.to_path_buf();
+                glib::spawn_future_local(async move {
+                    let decoded = gtk::gio::spawn_blocking(move || {
+                        gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(&decode_path, 88, 88, true)
+                            .ok()
+                            .map(|pb| pb.apply_embedded_orientation().unwrap_or(pb))
+                            .map(|pb| {
+                                (pb.read_pixel_bytes(), pb.width(), pb.height(), pb.rowstride() as usize, pb.has_alpha())
+                            })
+                    })
+                    .await;
+                    if let (Some(pic), Ok(Some((bytes, w, h, stride, alpha)))) = (pic_weak.upgrade(), decoded) {
+                        let format = if alpha { gtk::gdk::MemoryFormat::R8g8b8a8 } else { gtk::gdk::MemoryFormat::R8g8b8 };
+                        let tex = gtk::gdk::MemoryTexture::new(w, h, format, &bytes, stride);
+                        pic.set_paintable(Some(&tex));
+                    }
+                });
                 let cw = adw::Clamp::builder()
                     .orientation(gtk::Orientation::Horizontal)
                     .maximum_size(44)

@@ -166,3 +166,14 @@ func TestHelloListsEveryRequest(t *testing.T) {
 		t.Errorf("protocol %v", hello()["protocol"])
 	}
 }
+
+func TestDeleteTargetNumberSelfChat(t *testing.T) {
+	selfOnly := conv("self-1", part("+13165550000", true))
+	if got := deleteTargetNumber(selfOnly); got != "+13165550000" {
+		t.Fatalf("self chat target = %q, want +13165550000", got)
+	}
+	empty := conv("empty-1")
+	if got := deleteTargetNumber(empty); got != "" {
+		t.Fatalf("empty chat target = %q, want empty", got)
+	}
+}

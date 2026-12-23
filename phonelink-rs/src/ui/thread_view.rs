@@ -241,14 +241,18 @@ fn today() -> chrono::NaiveDate {
 
 // ── image decoding off the main thread ─────────────────────────────
 
+/// Max concurrent background image decodes (avoids spawning a burst of
+/// sandboxed image-loader subprocesses and spiking memory on chat open).
+const IMAGE_DECODE_WORKERS: usize = 3;
+
 /// What a worker hands back: header size and decoded pixels.
 struct Decoded {
     measured: Option<(i32, i32)>,
     pixels: Option<(glib::Bytes, i32, i32, usize, bool)>,
 }
 
-fn decode(path: &Path, can_fetch_full: bool) -> Decoded {
-    let Some((w, h)) = super::decodable_image(path) else {
+fn decode(path: &Path, can_fetch_full: bool, known: Option<(i32, i32)>) -> Decoded {
+    let Some((w, h)) = known.or_else(|| super::decodable_image(path)) else {
         return Decoded { measured: None, pixels: None };
     };
     let (dw, dh, _) = image_display(w, h, can_fetch_full);
@@ -257,6 +261,122 @@ fn decode(path: &Path, can_fetch_full: bool) -> Decoded {
         .map(|p| p.apply_embedded_orientation().unwrap_or(p))
         .map(|p| (p.read_pixel_bytes(), p.width(), p.height(), p.rowstride() as usize, p.has_alpha()));
     Decoded { measured: Some((w, h)), pixels }
+}
+
+type SizeSetter = Box<dyn Fn(Option<(i32, i32)>)>;
+
+struct DecodeJob {
+    picture: glib::WeakRef<gtk::Picture>,
+    path: PathBuf,
+    key: ImageKey,
+    can_fetch_full: bool,
+    measured: Option<(i32, i32)>,
+    apply_size: SizeSetter,
+}
+
+#[derive(Default)]
+struct DecodeQueue {
+    in_flight: usize,
+    pending: VecDeque<DecodeJob>,
+}
+
+fn enqueue_image_decode(job: DecodeJob) {
+    DECODE_QUEUE.with_borrow_mut(|q| q.pending.push_back(job));
+    pump_image_decodes();
+}
+
+fn pump_image_decodes() {
+    loop {
+        let next = DECODE_QUEUE.with_borrow_mut(|q| {
+            if q.in_flight >= IMAGE_DECODE_WORKERS {
+                return None;
+            }
+            while let Some(job) = q.pending.pop_front() {
+                if job.picture.upgrade().is_some() {
+                    q.in_flight += 1;
+                    return Some(job);
+                }
+            }
+            None
+        });
+        let Some(job) = next else {
+            return;
+        };
+        glib::spawn_future_local(async move {
+            let DecodeJob { picture, path, key, can_fetch_full, measured, apply_size } = job;
+            // Re-check cache in case an earlier queued job decoded the same image.
+            let cached = IMAGES.with_borrow_mut(|c| c.texture(&key));
+            if let Some(tex) = cached {
+                if let Some(pic) = picture.upgrade() {
+                    pic.set_paintable(Some(&tex));
+                }
+            } else if picture.upgrade().is_some() {
+                let p = path.clone();
+                if let Ok(decoded) = gio::spawn_blocking(move || decode(&p, can_fetch_full, measured)).await {
+                    if decoded.measured != measured {
+                        IMAGES.with_borrow_mut(|c| c.sizes.insert(key.clone(), decoded.measured));
+                        if picture.upgrade().is_some() {
+                            apply_size(decoded.measured);
+                        }
+                    }
+                    if let Some((bytes, w, h, stride, alpha)) = decoded.pixels {
+                        let format = if alpha { gdk::MemoryFormat::R8g8b8a8 } else { gdk::MemoryFormat::R8g8b8 };
+                        let tex: gdk::Texture = gdk::MemoryTexture::new(w, h, format, &bytes, stride).upcast();
+                        IMAGES.with_borrow_mut(|c| c.remember(key, tex.clone()));
+                        if let Some(pic) = picture.upgrade() {
+                            pic.set_paintable(Some(&tex));
+                        }
+                    }
+                }
+            }
+            DECODE_QUEUE.with_borrow_mut(|q| q.in_flight = q.in_flight.saturating_sub(1));
+            pump_image_decodes();
+        });
+    }
+}
+
+/// Active inline video/audio players in the open chat, torn down immediately on
+/// chat switch so GStreamer pipelines and decoder threads don't linger in RAM.
+#[derive(Default)]
+struct ActiveMedia {
+    videos: Vec<glib::WeakRef<gtk::Video>>,
+    audio: Vec<(glib::WeakRef<gtk::MediaControls>, glib::WeakRef<gtk::MediaFile>)>,
+}
+
+impl ActiveMedia {
+    fn register_video(&mut self, v: &gtk::Video) {
+        self.videos.retain(|w| w.upgrade().is_some());
+        self.videos.push(v.downgrade());
+    }
+
+    fn register_audio(&mut self, controls: &gtk::MediaControls, file: &gtk::MediaFile) {
+        self.audio.retain(|(c, _)| c.upgrade().is_some());
+        self.audio.push((controls.downgrade(), file.downgrade()));
+    }
+
+    fn release_all(&mut self) {
+        for w in self.videos.drain(..) {
+            if let Some(v) = w.upgrade() {
+                if let Some(s) = v.media_stream() {
+                    s.pause();
+                }
+                v.set_media_stream(gtk::MediaStream::NONE);
+            }
+        }
+        for (cw, fw) in self.audio.drain(..) {
+            if let Some(f) = fw.upgrade() {
+                f.pause();
+                f.clear();
+            }
+            if let Some(c) = cw.upgrade() {
+                c.set_media_stream(gtk::MediaStream::NONE);
+            }
+        }
+    }
+}
+
+fn release_active_media() {
+    ACTIVE_MEDIA.with_borrow_mut(ActiveMedia::release_all);
 }
 
 type ImageKey = (PathBuf, i64);
@@ -300,6 +420,8 @@ impl ImageCache {
 
 thread_local! {
     static IMAGES: RefCell<ImageCache> = RefCell::default();
+    static DECODE_QUEUE: RefCell<DecodeQueue> = RefCell::default();
+    static ACTIVE_MEDIA: RefCell<ActiveMedia> = RefCell::default();
 }
 
 // ── widgets ────────────────────────────────────────────────────────
@@ -957,22 +1079,13 @@ fn image_widget(
     match texture {
         Some(tex) => picture.set_paintable(Some(&tex)),
         None => {
-            let picture = picture.clone();
-            glib::spawn_future_local(async move {
-                let p = path.clone();
-                let Ok(decoded) = gio::spawn_blocking(move || decode(&p, can_fetch_full)).await else {
-                    return;
-                };
-                if decoded.measured != measured {
-                    IMAGES.with_borrow_mut(|c| c.sizes.insert(key.clone(), decoded.measured));
-                    apply_size(decoded.measured);
-                }
-                if let Some((bytes, w, h, stride, alpha)) = decoded.pixels {
-                    let format = if alpha { gdk::MemoryFormat::R8g8b8a8 } else { gdk::MemoryFormat::R8g8b8 };
-                    let tex: gdk::Texture = gdk::MemoryTexture::new(w, h, format, &bytes, stride).upcast();
-                    IMAGES.with_borrow_mut(|c| c.remember(key, tex.clone()));
-                    picture.set_paintable(Some(&tex));
-                }
+            enqueue_image_decode(DecodeJob {
+                picture: picture.downgrade(),
+                path,
+                key,
+                can_fetch_full,
+                measured,
+                apply_size: Box::new(apply_size),
             });
         }
     }
@@ -1021,20 +1134,71 @@ fn file_chip(att: &Attachment, actions: &BubbleActions, extras: &SharedExtras, u
         left.connect_released(move |_, _, _, _| run(if local { FileAction::Open } else { FileAction::Download }));
     }
     row.add_controller(left);
-    // A voice message or video that is here plays in the chat.
+    // A voice message or video plays in the chat on demand (click-to-play),
+    // avoiding eager GStreamer pipelines and hundreds of MB of RAM per chat.
     let outer: gtk::Widget = match (path, att.mime_type.split('/').next()) {
         (Some(p), Some(kind @ ("audio" | "video"))) => {
             let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
             column.add_css_class("message-media");
             if kind == "video" {
-                let video = gtk::Video::for_filename(Some(&p));
-                video.set_autoplay(false);
-                video.set_size_request(320, 200);
-                column.append(&video);
+                let play_btn = gtk::Button::new();
+                play_btn.add_css_class("flat");
+                play_btn.add_css_class("video-placeholder");
+                play_btn.set_size_request(320, 180);
+                play_btn.set_cursor_from_name(Some("pointer"));
+                play_btn.set_tooltip_text(Some("Click to play video"));
+                let inner = gtk::Box::new(gtk::Orientation::Vertical, 8);
+                inner.set_halign(gtk::Align::Center);
+                inner.set_valign(gtk::Align::Center);
+                let play_icon = gtk::Image::from_icon_name("media-playback-start-symbolic");
+                super::scale::icon(&play_icon, 36);
+                inner.append(&play_icon);
+                let hint = gtk::Label::new(Some("Play video"));
+                hint.add_css_class("caption");
+                hint.add_css_class("dim-label");
+                inner.append(&hint);
+                play_btn.set_child(Some(&inner));
+                let col_weak = column.downgrade();
+                let btn_weak = play_btn.downgrade();
+                play_btn.connect_clicked(move |_| {
+                    let (Some(col), Some(btn)) = (col_weak.upgrade(), btn_weak.upgrade()) else {
+                        return;
+                    };
+                    let video = gtk::Video::for_filename(Some(&p));
+                    video.set_autoplay(true);
+                    video.set_size_request(320, 200);
+                    ACTIVE_MEDIA.with_borrow_mut(|m| m.register_video(&video));
+                    col.prepend(&video);
+                    col.remove(&btn);
+                });
+                column.append(&play_btn);
             } else {
-                let controls = gtk::MediaControls::new(Some(&gtk::MediaFile::for_filename(&p)));
-                controls.set_size_request(260, -1);
-                column.append(&controls);
+                let play_btn = gtk::Button::new();
+                play_btn.add_css_class("flat");
+                play_btn.add_css_class("audio-placeholder");
+                play_btn.set_halign(gtk::Align::Start);
+                play_btn.set_cursor_from_name(Some("pointer"));
+                let inner = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                let play_icon = gtk::Image::from_icon_name("media-playback-start-symbolic");
+                inner.append(&play_icon);
+                let text = if shown_name == "Voice message" { "Play voice message" } else { "Play audio" };
+                inner.append(&gtk::Label::new(Some(text)));
+                play_btn.set_child(Some(&inner));
+                let col_weak = column.downgrade();
+                let btn_weak = play_btn.downgrade();
+                play_btn.connect_clicked(move |_| {
+                    let (Some(col), Some(btn)) = (col_weak.upgrade(), btn_weak.upgrade()) else {
+                        return;
+                    };
+                    let media = gtk::MediaFile::for_filename(&p);
+                    let controls = gtk::MediaControls::new(Some(&media));
+                    controls.set_size_request(260, -1);
+                    ACTIVE_MEDIA.with_borrow_mut(|m| m.register_audio(&controls, &media));
+                    col.prepend(&controls);
+                    col.remove(&btn);
+                    media.play();
+                });
+                column.append(&play_btn);
             }
             column.append(&row);
             column.upcast()
@@ -1153,6 +1317,7 @@ struct State {
     find_needle: String,
     find_matches: Vec<i64>,
     find_current: usize,
+    thread_search: search::ThreadSearch,
     /// The match outlined now.
     highlighted: Option<i64>,
     /// Show this message, not the bottom, when the build finishes.
@@ -2073,17 +2238,35 @@ impl ThreadView {
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| IMAGE_FILE_EXTS.contains(&e.to_ascii_lowercase().as_str()));
-        let info = looks_like_picture.then(|| gtk::gdk_pixbuf::Pixbuf::file_info(&path)).flatten();
-        match info {
-            Some((_, w, h)) => {
+        let dims = looks_like_picture.then(|| super::decodable_image(&path)).flatten();
+        match dims {
+            Some((w, h)) => {
                 let (w, h) = preview_size(w.max(1), h.max(1));
-                let picture = gtk::Picture::for_filename(&path);
+                let picture = gtk::Picture::new();
                 picture.set_can_shrink(true);
                 picture.set_content_fit(gtk::ContentFit::Cover);
                 picture.set_overflow(gtk::Overflow::Hidden);
                 picture.add_css_class("compose-thumb");
                 picture.set_size_request(w, h);
-                // A picture asks for its full pixel size; the clamps hold it.
+                // Decode at 2× preview size off the main thread instead of
+                // loading full multi-megapixel pixels into RAM synchronously.
+                let pic_weak = picture.downgrade();
+                let decode_path = path.clone();
+                let (dw, dh) = (w * IMAGE_DECODE_SCALE, h * IMAGE_DECODE_SCALE);
+                glib::spawn_future_local(async move {
+                    let decoded = gio::spawn_blocking(move || {
+                        Pixbuf::from_file_at_scale(&decode_path, dw, dh, true)
+                            .ok()
+                            .map(|p| p.apply_embedded_orientation().unwrap_or(p))
+                            .map(|p| (p.read_pixel_bytes(), p.width(), p.height(), p.rowstride() as usize, p.has_alpha()))
+                    })
+                    .await;
+                    if let (Some(pic), Ok(Some((bytes, pw, ph, stride, alpha)))) = (pic_weak.upgrade(), decoded) {
+                        let format = if alpha { gdk::MemoryFormat::R8g8b8a8 } else { gdk::MemoryFormat::R8g8b8 };
+                        let tex = gdk::MemoryTexture::new(pw, ph, format, &bytes, stride);
+                        pic.set_paintable(Some(&tex));
+                    }
+                });
                 let cw = adw::Clamp::builder()
                     .orientation(gtk::Orientation::Horizontal)
                     .maximum_size(w)
@@ -2324,6 +2507,7 @@ impl ThreadView {
     }
 
     pub fn show_empty(&self) {
+        release_active_media();
         let old = self.state.borrow_mut().thread_id.take();
         if let Some(old) = old {
             self.stash_draft(old);
@@ -2415,6 +2599,7 @@ impl ThreadView {
                 st.window = THREAD_WINDOW;
                 st.thread_id = Some(conv.thread_id);
                 st.reveal = None;
+                st.thread_search.clear();
                 st.extras.clear();
                 st.replying = None;
                 st.more_on_phone = false;
@@ -2628,7 +2813,7 @@ impl ThreadView {
             if j > 0 {
                 return glib::ControlFlow::Continue;
             }
-            if reveal_when_done {
+            if reveal_when_done || this.state.borrow().reveal.is_some() {
                 super::perf::built();
                 this.finish_open();
             }
@@ -2835,9 +3020,10 @@ impl ThreadView {
     /// widen the window so the next build includes it.
     fn start_find(&self, needle: &str, at: Option<i64>) {
         {
-            let mut st = self.state.borrow_mut();
+            let mut guard = self.state.borrow_mut();
+            let st = &mut *guard;
             st.find_needle = needle.to_string();
-            st.find_matches = search::matching_uids(&st.all, needle);
+            st.find_matches = st.thread_search.matching_uids(&st.all, needle);
             st.find_current = at
                 .and_then(|u| st.find_matches.iter().position(|m| *m == u))
                 .unwrap_or(st.find_matches.len().saturating_sub(1));
@@ -2857,12 +3043,13 @@ impl ThreadView {
 
     fn find_changed(self: &Rc<Self>, text: &str) {
         {
-            let mut st = self.state.borrow_mut();
+            let mut guard = self.state.borrow_mut();
+            let st = &mut *guard;
             if st.find_needle == text {
                 return;
             }
             st.find_needle = text.to_string();
-            st.find_matches = search::matching_uids(&st.all, text);
+            st.find_matches = st.thread_search.matching_uids(&st.all, text);
             st.find_current = st.find_matches.len().saturating_sub(1);
         }
         self.show_find_current();
@@ -2930,12 +3117,13 @@ impl ThreadView {
     /// New or removed messages: recount the matches, keeping the current one.
     fn refresh_find(&self) {
         {
-            let mut st = self.state.borrow_mut();
+            let mut guard = self.state.borrow_mut();
+            let st = &mut *guard;
             if st.find_needle.is_empty() {
                 return;
             }
             let current = st.find_matches.get(st.find_current).copied();
-            st.find_matches = search::matching_uids(&st.all, &st.find_needle);
+            st.find_matches = st.thread_search.matching_uids(&st.all, &st.find_needle);
             st.find_current = current
                 .and_then(|u| st.find_matches.iter().position(|m| *m == u))
                 .unwrap_or(st.find_matches.len().saturating_sub(1));
@@ -3054,6 +3242,7 @@ impl ThreadView {
     }
 
     fn clear(&self) {
+        release_active_media();
         let mut st = self.state.borrow_mut();
         st.earlier = None;
         st.bubbles.clear();

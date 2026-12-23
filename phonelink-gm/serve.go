@@ -259,21 +259,33 @@ func serve(l *link, timeout time.Duration) int {
 	state := &chats{byID: map[string]*gmproto.Conversation{}, simsSeen: make(chan struct{})}
 	// askFullSize asks the phone, once per picture, for the full file of
 	// one only a preview of is on Google's side (as the mautrix bridge does).
+	// Concurrency and cache size are bounded so bursts don't flood the phone
+	// or grow memory without bound.
 	var askedMu sync.Mutex
 	asked := map[string]bool{}
+	fullSizeSem := make(chan struct{}, 4)
 	askFullSize := func(ev msgEvent) {
 		for _, part := range thumbParts(ev) {
+			key := ev.Msg + "/" + part
 			askedMu.Lock()
-			seen := asked[ev.Msg+"/"+part]
-			asked[ev.Msg+"/"+part] = true
+			seen := asked[key]
+			if !seen {
+				if len(asked) >= 2000 {
+					asked = map[string]bool{}
+				}
+				asked[key] = true
+			}
 			askedMu.Unlock()
 			if seen {
 				continue
 			}
+			msgID, partID := ev.Msg, part
 			go func() {
+				fullSizeSem <- struct{}{}
+				defer func() { <-fullSizeSem }()
 				ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 				defer cancel()
-				if _, err := l.cli.GetFullSizeImage(ctx, ev.Msg, part); err != nil {
+				if _, err := l.cli.GetFullSizeImage(ctx, msgID, partID); err != nil {
 					l.logger.Warn().Err(err).Msg("asking for a full-size picture")
 				}
 			}()

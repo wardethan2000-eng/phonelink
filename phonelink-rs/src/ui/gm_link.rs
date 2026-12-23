@@ -10,7 +10,7 @@
 //! exits, the helper's stdin closes and it quits.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::rc::Rc;
 use std::time::Duration;
@@ -22,10 +22,85 @@ use crate::core::phone_delete;
 
 type Done = Box<dyn FnOnce(Reply)>;
 
+/// Non-blocking FIFO writer for the helper's stdin pipe so a slow or full pipe
+/// can never freeze the GTK main thread.
+#[derive(Default)]
+struct PipeWriter {
+    stream: Option<gio::OutputStream>,
+    queue: VecDeque<Vec<u8>>,
+    writing: bool,
+    generation: u64,
+}
+
+impl PipeWriter {
+    fn reset(&mut self, stream: Option<gio::OutputStream>) {
+        self.stream = stream;
+        self.queue.clear();
+        self.writing = false;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn close(&mut self) {
+        self.queue.clear();
+        self.writing = false;
+        self.generation = self.generation.wrapping_add(1);
+        if let Some(stream) = self.stream.take() {
+            let _ = stream.close(gio::Cancellable::NONE);
+        }
+    }
+}
+
+fn enqueue_write(writer: &Rc<RefCell<PipeWriter>>, line: &str) {
+    let mut bytes = line.as_bytes().to_vec();
+    bytes.push(b'\n');
+    let start = {
+        let mut w = writer.borrow_mut();
+        if w.stream.is_none() {
+            return;
+        }
+        w.queue.push_back(bytes);
+        if w.writing {
+            None
+        } else {
+            w.writing = true;
+            Some(w.generation)
+        }
+    };
+    let Some(generation) = start else { return };
+    let writer = writer.clone();
+    glib::spawn_future_local(async move {
+        loop {
+            let next = {
+                let mut w = writer.borrow_mut();
+                if w.generation != generation {
+                    return;
+                }
+                match (w.stream.clone(), w.queue.pop_front()) {
+                    (Some(s), Some(buf)) => Some((s, buf)),
+                    _ => {
+                        w.writing = false;
+                        return;
+                    }
+                }
+            };
+            let Some((stream, buf)) = next else { return };
+            if let Err((_, e)) = stream.write_all_future(buf, glib::Priority::DEFAULT).await {
+                log::warn!("Google Messages link: write failed: {e}");
+                let mut w = writer.borrow_mut();
+                if w.generation == generation {
+                    w.queue.clear();
+                    w.writing = false;
+                }
+                return;
+            }
+        }
+    });
+}
+
 #[derive(Default)]
 struct State {
     proc: Option<gio::Subprocess>,
-    stdin: Option<gio::OutputStream>,
+    writer: Rc<RefCell<PipeWriter>>,
     ready: bool,
     next_id: u64,
     pending: HashMap<u64, Done>,
@@ -78,22 +153,20 @@ impl GmLink {
     /// exit isn't reported. `done` runs once it has exited (it then no
     /// longer holds the session).
     pub fn stop(self: &Rc<Self>, done: impl FnOnce() + 'static) {
-        let (proc, stdin) = {
+        let (proc, writer) = {
             let mut s = self.state.borrow_mut();
             s.stopped = true;
             if let Some(id) = s.restart.take() {
                 id.remove();
             }
-            (s.proc.clone(), s.stdin.take())
+            (s.proc.clone(), s.writer.clone())
         };
         let Some(proc) = proc else {
             done();
             return;
         };
         // Closing stdin makes the helper disconnect and exit.
-        if let Some(stdin) = stdin {
-            let _ = stdin.close(gio::Cancellable::NONE);
-        }
+        writer.borrow_mut().close();
         // Still there after 10 s: kill it.
         let killer: Rc<RefCell<Option<glib::SourceId>>> = Rc::default();
         let id = glib::timeout_add_local_once(Duration::from_secs(10), {
@@ -148,11 +221,9 @@ impl GmLink {
                 self.refuse(id, &what);
                 return true;
             }
-            (line, s.stdin.clone())
+            (line, s.writer.clone())
         };
-        if let Some(stdin) = write_now {
-            write_line(&stdin, &line);
-        }
+        enqueue_write(&write_now, &line);
         true
     }
 
@@ -196,7 +267,7 @@ impl GmLink {
         {
             let mut s = self.state.borrow_mut();
             s.proc = Some(proc.clone());
-            s.stdin = Some(stdin);
+            s.writer.borrow_mut().reset(Some(stdin));
             s.ready = false;
             s.info = None;
         }
@@ -250,7 +321,7 @@ impl GmLink {
                 (self.on_event)(Incoming::Hello(info));
             }
             Incoming::Ready { me } => {
-                let (stdin, queued, said_hello) = {
+                let (writer, queued, said_hello) = {
                     let mut s = self.state.borrow_mut();
                     s.ready = true;
                     s.failures = 0;
@@ -262,16 +333,14 @@ impl GmLink {
                     for (id, line) in refused {
                         self.refuse(id, &info.refuses(&line).unwrap_or_default());
                     }
-                    (self.state.borrow().stdin.clone(), queued, said_hello)
+                    (self.state.borrow().writer.clone(), queued, said_hello)
                 };
                 log::info!("messages helper: connected");
                 if !said_hello {
                     (self.on_event)(Incoming::Hello(HelperInfo::without_hello()));
                 }
-                if let Some(stdin) = stdin {
-                    for (_, line) in queued {
-                        write_line(&stdin, &line);
-                    }
+                for (_, line) in queued {
+                    enqueue_write(&writer, &line);
                 }
                 (self.on_event)(Incoming::Ready { me });
             }
@@ -291,7 +360,7 @@ impl GmLink {
         let pending = {
             let mut s = self.state.borrow_mut();
             s.proc = None;
-            s.stdin = None;
+            s.writer.borrow_mut().reset(None);
             s.queued.clear();
             if !s.ready {
                 s.failures += 1;
@@ -323,15 +392,5 @@ impl GmLink {
                 this.spawn();
             }
         }));
-    }
-}
-
-/// Lines are small and the helper reads all the time, so a blocking write
-/// on the pipe is fine (and keeps requests in order).
-fn write_line(stdin: &gio::OutputStream, line: &str) {
-    let mut bytes = line.as_bytes().to_vec();
-    bytes.push(b'\n');
-    if let Err(e) = stdin.write_all(&bytes, gio::Cancellable::NONE) {
-        log::warn!("Google Messages link: write failed: {e}");
     }
 }

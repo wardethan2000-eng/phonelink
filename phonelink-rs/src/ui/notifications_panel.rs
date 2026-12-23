@@ -352,16 +352,49 @@ impl NotificationsPanel {
     }
 }
 
+thread_local! {
+    /// Cached 32 px notification icons, keyed by (path, mtime ms).
+    static NOTIF_ICONS: RefCell<HashMap<(String, i64), gtk::gdk::Texture>> = RefCell::default();
+}
+
 /// The notification's own picture (32 px), else an icon by app name.
+/// Decodes off the main thread and caches by path + mtime.
 fn load_icon(image: &gtk::Image, n: &Notification) {
-    if n.has_icon
-        && !n.icon_path.is_empty()
-        && super::decodable_image(std::path::Path::new(&n.icon_path)).is_some()
-        && let Ok(pb) = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(&n.icon_path, 32, 32, true)
-    {
-        #[allow(deprecated)] // Texture::for_pixbuf: the replacement needs GTK 4.20.
-        image.set_paintable(Some(&gtk::gdk::Texture::for_pixbuf(&pb)));
+    image.set_icon_name(Some(&icons::resolve(notes::app_icon_name(&n.app_name))));
+    if !n.has_icon || n.icon_path.is_empty() {
         return;
     }
-    image.set_icon_name(Some(&icons::resolve(notes::app_icon_name(&n.app_name))));
+    let path = n.icon_path.clone();
+    let mtime = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as i64);
+    let key = (path.clone(), mtime);
+    if let Some(tex) = NOTIF_ICONS.with_borrow(|c| c.get(&key).cloned()) {
+        image.set_paintable(Some(&tex));
+        return;
+    }
+    let target = image.downgrade();
+    glib::spawn_future_local(async move {
+        let decoded = gtk::gio::spawn_blocking(move || {
+            super::decodable_image(std::path::Path::new(&path))?;
+            let pb = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(&path, 32, 32, true).ok()?;
+            Some((pb.read_pixel_bytes(), pb.width(), pb.height(), pb.rowstride() as usize, pb.has_alpha()))
+        })
+        .await;
+        if let Ok(Some((bytes, w, h, stride, alpha))) = decoded {
+            let format = if alpha { gtk::gdk::MemoryFormat::R8g8b8a8 } else { gtk::gdk::MemoryFormat::R8g8b8 };
+            let tex: gtk::gdk::Texture = gtk::gdk::MemoryTexture::new(w, h, format, &bytes, stride).upcast();
+            NOTIF_ICONS.with_borrow_mut(|c| {
+                if c.len() >= 128 {
+                    c.clear();
+                }
+                c.insert(key, tex.clone());
+            });
+            if let Some(img) = target.upgrade() {
+                img.set_paintable(Some(&tex));
+            }
+        }
+    });
 }

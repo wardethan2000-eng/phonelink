@@ -225,6 +225,34 @@ pub fn matching_uids(messages: &[SmsMessage], needle: &str) -> Vec<i64> {
     messages.iter().filter(|m| !m.body.is_empty() && fold(&m.body).text.contains(q.as_str())).map(|m| m.uid).collect()
 }
 
+/// Folded message text for a single open thread, cached across keystrokes in
+/// in-chat find (`Ctrl+F`) so long threads aren't re-folded on every letter.
+#[derive(Default)]
+pub struct ThreadSearch {
+    sig: (usize, i64, i64),
+    folded: Vec<(i64, String)>,
+}
+
+impl ThreadSearch {
+    pub fn clear(&mut self) {
+        self.sig = (0, 0, 0);
+        self.folded.clear();
+    }
+
+    pub fn matching_uids(&mut self, messages: &[SmsMessage], needle: &str) -> Vec<i64> {
+        let Some(q) = fold_query(needle) else { return Vec::new() };
+        let newest = messages.iter().map(|m| m.date).max().unwrap_or(0);
+        let top_uid = messages.iter().map(|m| m.uid).max().unwrap_or(0);
+        let sig = (messages.len(), newest, top_uid);
+        if self.sig != sig || (self.folded.is_empty() && messages.iter().any(|m| !m.body.is_empty())) {
+            self.folded =
+                messages.iter().filter(|m| !m.body.is_empty()).map(|m| (m.uid, fold(&m.body).text)).collect();
+            self.sig = sig;
+        }
+        self.folded.iter().filter(|(_, body)| body.contains(q.as_str())).map(|(uid, _)| *uid).collect()
+    }
+}
+
 /// `text` as Pango markup with `ranges` in bold.
 pub fn bold_markup(text: &str, ranges: &[(usize, usize)]) -> String {
     let mut out = String::new();
@@ -395,6 +423,13 @@ mod tests {
     fn thread_matches_in_order() {
         let msgs = vec![msg(1, 1, "Party?"), msg(2, 2, "no"), msg(3, 3, "the PARTY was fun"), msg(4, 4, "")];
         assert_eq!(matching_uids(&msgs, "party"), [1, 3]);
+        let mut ts = ThreadSearch::default();
+        assert_eq!(ts.matching_uids(&msgs, "p"), [1, 3]);
+        assert_eq!(ts.matching_uids(&msgs, "party"), [1, 3]);
+        assert_eq!(ts.matching_uids(&msgs, "fun"), [3]);
+        let mut more = msgs;
+        more.push(msg(5, 5, "another party"));
+        assert_eq!(ts.matching_uids(&more, "party"), [1, 3, 5]);
     }
 
     #[test]

@@ -51,6 +51,21 @@ fn initial(name: &str, phone: &str) -> String {
     src.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default()
 }
 
+thread_local! {
+    /// Decoded 128 px contact photo avatars, keyed by (path, mtime ms) so
+    /// row rebuilds and the Forward dialog reuse them without re-decoding.
+    static AVATARS: RefCell<HashMap<(std::path::PathBuf, i64), gtk::gdk::Texture>> = RefCell::default();
+}
+
+fn avatar_key(path: &std::path::Path) -> (std::path::PathBuf, i64) {
+    let mtime = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as i64);
+    (path.to_path_buf(), mtime)
+}
+
 pub(super) fn build_avatar(name: &str, phone: &str, is_group: bool, group_count: usize) -> gtk::Widget {
     if !is_group && let Some(path) = contact_photo_path(phone) {
         let picture = gtk::Picture::new();
@@ -58,9 +73,14 @@ pub(super) fn build_avatar(name: &str, phone: &str, is_group: bool, group_count:
         picture.set_can_shrink(true);
         picture.set_content_fit(gtk::ContentFit::Cover);
         picture.add_css_class("conversation-avatar-photo");
+        let key = avatar_key(std::path::Path::new(&path));
+        if let Some(tex) = AVATARS.with_borrow(|c| c.get(&key).cloned()) {
+            picture.set_paintable(Some(&tex));
+            return picture.upcast();
+        }
         // Decoded off the main thread at 128 px (sharp up to ~2×): full-size contact
         // photos decoded per row made the first list build stall.
-        let target = picture.clone();
+        let target = picture.downgrade();
         glib::spawn_future_local(async move {
             let decoded = gtk::gio::spawn_blocking(move || {
                 super::decodable_image(std::path::Path::new(&path))?;
@@ -70,8 +90,16 @@ pub(super) fn build_avatar(name: &str, phone: &str, is_group: bool, group_count:
             .await;
             if let Ok(Some((bytes, w, h, stride, alpha))) = decoded {
                 let format = if alpha { gtk::gdk::MemoryFormat::R8g8b8a8 } else { gtk::gdk::MemoryFormat::R8g8b8 };
-                let tex = gtk::gdk::MemoryTexture::new(w, h, format, &bytes, stride);
-                target.set_paintable(Some(&tex));
+                let tex: gtk::gdk::Texture = gtk::gdk::MemoryTexture::new(w, h, format, &bytes, stride).upcast();
+                AVATARS.with_borrow_mut(|c| {
+                    if c.len() >= 256 {
+                        c.clear();
+                    }
+                    c.insert(key, tex.clone());
+                });
+                if let Some(target) = target.upgrade() {
+                    target.set_paintable(Some(&tex));
+                }
             }
         });
         return picture.upcast();
