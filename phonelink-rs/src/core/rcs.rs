@@ -7,7 +7,7 @@
 use super::gm::GmReaction;
 
 /// The reactions Google Messages offers (its fixed emoji types).
-pub const QUICK_REACTIONS: [&str; 7] = ["👍", "😍", "😂", "😮", "😥", "😠", "👎"];
+pub const QUICK_REACTIONS: [&str; 7] = ["👍", "❤️", "😂", "😮", "😥", "😠", "👎"];
 
 /// What one bubble shows from Google Messages.
 #[derive(Debug, Clone, PartialEq, Default)]
