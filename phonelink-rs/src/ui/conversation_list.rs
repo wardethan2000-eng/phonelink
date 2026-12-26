@@ -414,6 +414,8 @@ type EventHandler = Rc<dyn Fn(ListEvent)>;
 
 pub struct ConversationList {
     pub widget: gtk::Box,
+    scrolled: gtk::ScrolledWindow,
+    scroll_box: gtk::Box,
     listbox: gtk::ListBox,
     state: RefCell<State>,
     on_selected: RefCell<Option<SelectedHandler>>,
@@ -526,6 +528,8 @@ impl ConversationList {
 
         let this = Rc::new(Self {
             widget,
+            scrolled,
+            scroll_box,
             listbox: listbox.clone(),
             state: RefCell::default(),
             on_selected: RefCell::default(),
@@ -629,20 +633,46 @@ impl ConversationList {
         });
         listbox.add_controller(clicks);
 
-        // Esc leaves multi-select (keeping the open chat selected), or clears
-        // an active search filter.
+        // Keyboard navigation in the chat list: Up/Down step through visible
+        // chats (opening each one), Enter jumps into the message box, and Esc
+        // leaves multi-select or clears an active search filter.
         let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = Rc::downgrade(&this);
-        keys.connect_key_pressed(move |_, key, _, _| match (key, weak.upgrade()) {
-            (gtk::gdk::Key::Escape, Some(this)) if this.selected_threads().len() > 1 => {
-                this.collapse_selection();
-                glib::Propagation::Stop
+        keys.connect_key_pressed(move |_, key, _, state| {
+            let Some(this) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            let mods = state
+                & (gtk::gdk::ModifierType::SHIFT_MASK
+                    | gtk::gdk::ModifierType::CONTROL_MASK
+                    | gtk::gdk::ModifierType::ALT_MASK);
+            match key {
+                gtk::gdk::Key::Escape if this.selected_threads().len() > 1 => {
+                    this.collapse_selection();
+                    glib::Propagation::Stop
+                }
+                gtk::gdk::Key::Escape if !this.search_entry.text().is_empty() => {
+                    this.clear_search();
+                    glib::Propagation::Stop
+                }
+                gtk::gdk::Key::Down if mods.is_empty() => {
+                    this.step_selection(1, true);
+                    glib::Propagation::Stop
+                }
+                gtk::gdk::Key::Up if mods.is_empty() => {
+                    this.step_selection(-1, true);
+                    glib::Propagation::Stop
+                }
+                gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter if mods.is_empty() => {
+                    if let [tid] = this.selected_threads().as_slice() {
+                        this.emit(ListEvent::Clicked(*tid));
+                        return glib::Propagation::Stop;
+                    }
+                    glib::Propagation::Proceed
+                }
+                _ => glib::Propagation::Proceed,
             }
-            (gtk::gdk::Key::Escape, Some(this)) if !this.search_entry.text().is_empty() => {
-                this.clear_search();
-                glib::Propagation::Stop
-            }
-            _ => glib::Propagation::Proceed,
         });
         listbox.add_controller(keys);
         let weak = Rc::downgrade(&this);
@@ -735,6 +765,40 @@ impl ConversationList {
                 this.clear_search();
             }
         });
+        // Up/Down from the search box step through matching chats while
+        // keeping focus in the search box so you can keep arrowing or typing;
+        // Enter jumps straight into the selected (or first) chat to reply.
+        let search_keys = gtk::EventControllerKey::new();
+        search_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(&this);
+        search_keys.connect_key_pressed(move |_, key, _, state| {
+            let Some(this) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            let mods = state
+                & (gtk::gdk::ModifierType::SHIFT_MASK
+                    | gtk::gdk::ModifierType::CONTROL_MASK
+                    | gtk::gdk::ModifierType::ALT_MASK);
+            if !mods.is_empty() {
+                return glib::Propagation::Proceed;
+            }
+            match key {
+                gtk::gdk::Key::Down => {
+                    this.step_selection(1, false);
+                    glib::Propagation::Stop
+                }
+                gtk::gdk::Key::Up => {
+                    this.step_selection(-1, false);
+                    glib::Propagation::Stop
+                }
+                gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter => {
+                    this.activate_from_search();
+                    glib::Propagation::Stop
+                }
+                _ => glib::Propagation::Proceed,
+            }
+        });
+        search.add_controller(search_keys);
         this
     }
 
@@ -1133,6 +1197,96 @@ impl ConversationList {
         }
     }
 
+    /// Visible chat rows in current display order.
+    fn visible_rows(&self) -> Vec<(i64, gtk::ListBoxRow)> {
+        let st = self.state.borrow();
+        st.order
+            .iter()
+            .filter_map(|&tid| {
+                let row = st.rows.get(&tid)?;
+                row.row.is_visible().then(|| (tid, row.row.clone()))
+            })
+            .collect()
+    }
+
+    fn scroll_row_into_view(&self, row: &gtk::ListBoxRow) {
+        let Some(bounds) = row.compute_bounds(&self.scroll_box) else {
+            return;
+        };
+        let vadj = self.scrolled.vadjustment();
+        let top = f64::from(bounds.y());
+        let bottom = top + f64::from(bounds.height());
+        let cur = vadj.value();
+        let page = vadj.page_size();
+        if page <= 0.0 {
+            return;
+        }
+        let max_val = (vadj.upper() - page).max(0.0);
+        if top < cur {
+            vadj.set_value(top.clamp(0.0, max_val));
+        } else if bottom > cur + page {
+            vadj.set_value((bottom - page).clamp(0.0, max_val));
+        }
+    }
+
+    /// Move selection by `delta` among visible chats, opening the chat and
+    /// scrolling it into view. When `focus_row` is false (stepping from the
+    /// search box), keep focus and cursor position in the search box.
+    fn step_selection(&self, delta: isize, focus_row: bool) -> bool {
+        let visible = self.visible_rows();
+        let selected = self.selected_threads();
+        let current = selected.iter().find_map(|tid| visible.iter().position(|(t, _)| t == tid));
+        let Some(idx) = next_visible_index(current, visible.len(), delta) else {
+            return false;
+        };
+        let (tid, ref row) = visible[idx];
+        let cursor = if focus_row { 0 } else { self.search_entry.position() };
+        self.state.borrow_mut().anchor = Some(tid);
+        self.select_only(row);
+        self.scroll_row_into_view(row);
+        if focus_row {
+            row.grab_focus();
+        } else {
+            if self.search_entry.focus_child().is_none() && !self.search_entry.has_focus() {
+                self.search_entry.grab_focus();
+            }
+            self.search_entry.set_position(cursor);
+        }
+        true
+    }
+
+    /// Enter in the search box: open/focus the selected visible chat (or the
+    /// first visible match), else start a chat with the first suggested contact.
+    fn activate_from_search(&self) {
+        let visible = self.visible_rows();
+        let selected = self.selected_threads();
+        if let Some(tid) = selected.iter().copied().find(|tid| visible.iter().any(|(t, _)| t == tid)) {
+            self.emit(ListEvent::Clicked(tid));
+            return;
+        }
+        if let Some((tid, row)) = visible.first() {
+            self.state.borrow_mut().anchor = Some(*tid);
+            self.select_only(row);
+            self.scroll_row_into_view(row);
+            self.emit(ListEvent::Clicked(*tid));
+            return;
+        }
+        let first_contact = {
+            let st = self.state.borrow();
+            crate::core::contacts::contact_suggestions(
+                &st.search.to_lowercase(),
+                &st.contacts,
+                &st.conversation_phones,
+            )
+            .into_iter()
+            .next()
+        };
+        if let Some((name, address)) = first_contact {
+            self.search_entry.set_text("");
+            self.emit(ListEvent::Start { address, name });
+        }
+    }
+
     fn update_search_banner(&self) {
         let (active, shown, total) = {
             let st = self.state.borrow();
@@ -1336,6 +1490,17 @@ impl ConversationList {
     }
 }
 
+fn next_visible_index(current: Option<usize>, len: usize, delta: isize) -> Option<usize> {
+    if len == 0 || delta == 0 {
+        return None;
+    }
+    match current {
+        Some(i) => Some((i as isize + delta).clamp(0, (len - 1) as isize) as usize),
+        None if delta > 0 => Some(0),
+        None => Some(len - 1),
+    }
+}
+
 fn filter_status_label(shown: usize, total: usize) -> String {
     if shown == 0 {
         return "No matching chats".to_string();
@@ -1422,5 +1587,16 @@ mod tests {
         assert_eq!(filter_status_label(1, 1), "Showing 1 of 1 chat");
         assert_eq!(filter_status_label(1, 0), "Showing 1 chat");
         assert_eq!(filter_status_label(3, 0), "Showing 3 chats");
+    }
+
+    #[test]
+    fn arrow_navigation_bounds() {
+        assert_eq!(next_visible_index(None, 0, 1), None);
+        assert_eq!(next_visible_index(None, 5, 1), Some(0));
+        assert_eq!(next_visible_index(None, 5, -1), Some(4));
+        assert_eq!(next_visible_index(Some(0), 5, 1), Some(1));
+        assert_eq!(next_visible_index(Some(0), 5, -1), Some(0));
+        assert_eq!(next_visible_index(Some(4), 5, 1), Some(4));
+        assert_eq!(next_visible_index(Some(4), 5, -1), Some(3));
     }
 }

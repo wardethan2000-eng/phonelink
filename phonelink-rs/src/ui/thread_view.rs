@@ -3035,9 +3035,15 @@ impl ThreadView {
                 st.highlighted = Some(uid);
             }
         }
+        // Preserve focus (e.g. the sidebar search box when arrowing through
+        // matches): GtkSearchBar grabs focus on reveal otherwise.
+        let prev_focus = self.widget.root().and_then(|r| gtk::prelude::RootExt::focus(&r));
         // The entry's own change signal comes later and finds nothing new.
         self.find_entry.set_text(needle);
         self.find_bar.set_search_mode(true);
+        if let Some(w) = prev_focus {
+            w.grab_focus();
+        }
         self.update_find_label();
     }
 
