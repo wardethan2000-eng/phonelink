@@ -2486,6 +2486,11 @@ impl MessagesPage {
         self.reschedule();
     }
 
+    /// Clear any active conversation search filter (e.g. when hiding to the tray).
+    pub fn clear_search(&self) {
+        self.list.clear_search();
+    }
+
     /// Cleanly close the helper pipe when PhoneRelay quits.
     pub fn shutdown(&self) {
         if let Some(gm) = self.gm.borrow().as_ref() {

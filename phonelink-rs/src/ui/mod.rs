@@ -170,6 +170,13 @@ menubutton.calls-ringing image { animation: calls-ring 1s ease-in-out infinite; 
 .video-placeholder { border-radius: 12px; background-color: alpha(currentColor, 0.12); min-width: 280px; min-height: 160px; }
 .video-placeholder:hover { background-color: alpha(currentColor, 0.18); }
 .audio-placeholder { padding: 4px 10px; border-radius: 9999px; background-color: alpha(currentColor, 0.08); }
+/* Active sidebar search: clear accent outline and filtered status strip. */
+.conversation-search.search-active { background-color: alpha(@accent_bg_color, 0.14); box-shadow: inset 0 0 0 2px alpha(@accent_color, 0.85); }
+.search-filter-bar { margin: 2px 8px 6px 8px; padding: 5px 8px 5px 10px; border-radius: 8px; background-color: alpha(@accent_bg_color, 0.14); border: 1px solid alpha(@accent_color, 0.35); }
+.search-filter-icon { color: @accent_color; }
+.search-filter-label { font-size: 0.9em; font-weight: 600; }
+.search-filter-clear { min-height: 0; padding: 3px 10px; border-radius: 6px; font-size: 0.86em; font-weight: 600; background-color: @accent_bg_color; color: @accent_fg_color; }
+.search-filter-clear:hover { background-color: mix(@accent_bg_color, white, 0.12); }
 ";
 
 fn load_css() {

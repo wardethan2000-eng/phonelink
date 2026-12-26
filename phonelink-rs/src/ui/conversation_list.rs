@@ -313,7 +313,6 @@ impl Row {
                 if h.count > 1 {
                     markup = format!("{} matches · {markup}", h.count);
                 }
-                self.preview.set_use_markup(true);
                 self.preview.set_markup(&markup);
             }
             None => {
@@ -346,6 +345,8 @@ struct State {
     rows: HashMap<i64, Row>,
     /// Thread ids in list order (index = row position).
     order: Vec<i64>,
+    /// Total conversations in the current list (including rows still queued).
+    total_conversations: usize,
     search: String,
     /// Message-text matches for `search`, by thread (from the page).
     hits: HashMap<i64, Hit>,
@@ -418,6 +419,9 @@ pub struct ConversationList {
     on_selected: RefCell<Option<SelectedHandler>>,
     on_event: RefCell<Option<EventHandler>>,
     search_entry: gtk::SearchEntry,
+    /// Shown below the search box while a search filter is active.
+    search_filter_bar: gtk::Box,
+    search_filter_label: gtk::Label,
     contacts_header: gtk::Label,
     contacts_list: gtk::ListBox,
     /// "N selected · Cancel · Delete", while more than one chat is selected.
@@ -441,6 +445,7 @@ impl ConversationList {
         let search = gtk::SearchEntry::new();
         search.set_placeholder_text(Some("Search conversations or contacts…"));
         search.set_hexpand(true);
+        search.add_css_class("conversation-search");
         search_box.append(&search);
         let new_btn = gtk::Button::from_icon_name("list-add-symbolic");
         new_btn.set_tooltip_text(Some("New message or group"));
@@ -449,6 +454,25 @@ impl ConversationList {
         import_btn.set_tooltip_text(Some("Import contacts"));
         search_box.append(&import_btn);
         widget.append(&search_box);
+
+        let search_filter_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        search_filter_bar.add_css_class("search-filter-bar");
+        search_filter_bar.set_visible(false);
+        let filter_icon = gtk::Image::from_icon_name("edit-find-symbolic");
+        super::scale::icon(&filter_icon, 14);
+        filter_icon.add_css_class("search-filter-icon");
+        search_filter_bar.append(&filter_icon);
+        let search_filter_label = gtk::Label::new(None);
+        search_filter_label.set_halign(gtk::Align::Start);
+        search_filter_label.set_hexpand(true);
+        search_filter_label.set_ellipsize(pango::EllipsizeMode::End);
+        search_filter_label.add_css_class("search-filter-label");
+        search_filter_bar.append(&search_filter_label);
+        let clear_search_btn = gtk::Button::with_label("Show all");
+        clear_search_btn.add_css_class("search-filter-clear");
+        clear_search_btn.set_tooltip_text(Some("Clear search and show all chats (Esc)"));
+        search_filter_bar.append(&clear_search_btn);
+        widget.append(&search_filter_bar);
 
         let scrolled = gtk::ScrolledWindow::new();
         scrolled.set_vexpand(true);
@@ -507,11 +531,19 @@ impl ConversationList {
             on_selected: RefCell::default(),
             on_event: RefCell::default(),
             search_entry: search.clone(),
+            search_filter_bar,
+            search_filter_label,
             contacts_header,
             contacts_list: contacts_list.clone(),
             selection_bar,
             selection_label,
             archive_button: archive_button.clone(),
+        });
+        let weak = Rc::downgrade(&this);
+        clear_search_btn.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.clear_search();
+            }
         });
         let weak = Rc::downgrade(&this);
         archive_button.connect_clicked(move |_| {
@@ -597,12 +629,17 @@ impl ConversationList {
         });
         listbox.add_controller(clicks);
 
-        // Esc leaves multi-select, keeping the open chat selected.
+        // Esc leaves multi-select (keeping the open chat selected), or clears
+        // an active search filter.
         let keys = gtk::EventControllerKey::new();
         let weak = Rc::downgrade(&this);
         keys.connect_key_pressed(move |_, key, _, _| match (key, weak.upgrade()) {
             (gtk::gdk::Key::Escape, Some(this)) if this.selected_threads().len() > 1 => {
                 this.collapse_selection();
+                glib::Propagation::Stop
+            }
+            (gtk::gdk::Key::Escape, Some(this)) if !this.search_entry.text().is_empty() => {
+                this.clear_search();
                 glib::Propagation::Stop
             }
             _ => glib::Propagation::Proceed,
@@ -690,6 +727,12 @@ impl ConversationList {
                 let text = entry.text().to_string();
                 this.set_search(&text);
                 this.emit(ListEvent::Search(text));
+            }
+        });
+        let weak = Rc::downgrade(&this);
+        search.connect_stop_search(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.clear_search();
             }
         });
         this
@@ -1083,9 +1126,38 @@ impl ConversationList {
         }
     }
 
+    /// Clear the sidebar search box (no-op when already empty).
+    pub fn clear_search(&self) {
+        if !self.search_entry.text().is_empty() {
+            self.search_entry.set_text("");
+        }
+    }
+
+    fn update_search_banner(&self) {
+        let (active, shown, total) = {
+            let st = self.state.borrow();
+            let active = !st.search.trim().is_empty();
+            if !active {
+                (false, 0, 0)
+            } else {
+                let shown = st.rows.values().filter(|r| r.row.is_visible()).count();
+                let total = st.total_conversations.max(st.rows.len());
+                (true, shown, total)
+            }
+        };
+        if active {
+            self.search_entry.add_css_class("search-active");
+            self.search_filter_label.set_label(&filter_status_label(shown, total));
+            self.search_filter_bar.set_visible(true);
+        } else {
+            self.search_entry.remove_css_class("search-active");
+            self.search_filter_bar.set_visible(false);
+        }
+    }
+
     fn set_search(&self, needle: &str) {
         // "No conversations yet" is wrong while a search just has no match.
-        if needle.is_empty() {
+        if needle.trim().is_empty() {
             self.listbox.set_placeholder(Some(&placeholder()));
         } else {
             self.listbox.set_placeholder(None::<&gtk::Widget>);
@@ -1101,6 +1173,7 @@ impl ConversationList {
                 row.apply_search(&query, None);
             }
         }
+        self.update_search_banner();
         self.update_suggestions();
     }
 
@@ -1112,15 +1185,18 @@ impl ConversationList {
     /// Message-text matches for `needle`; ignored if the search has moved on.
     pub fn set_hits(&self, needle: &str, hits: HashMap<i64, Hit>) {
         let query = SearchQuery::new(needle);
-        let mut guard = self.state.borrow_mut();
-        let st = &mut *guard;
-        if st.search != needle {
-            return;
+        {
+            let mut guard = self.state.borrow_mut();
+            let st = &mut *guard;
+            if st.search != needle {
+                return;
+            }
+            st.hits = hits;
+            for (tid, row) in st.rows.iter_mut() {
+                row.apply_search(&query, st.hits.get(tid));
+            }
         }
-        st.hits = hits;
-        for (tid, row) in st.rows.iter_mut() {
-            row.apply_search(&query, st.hits.get(tid));
-        }
+        self.update_search_banner();
     }
 
     /// For a chat opened from a message match: the search text and the
@@ -1161,6 +1237,7 @@ impl ConversationList {
             }
         }
         st.order.retain(|t| wanted.contains(t));
+        st.total_conversations = convs.len();
         st.conversation_phones = convs
             .iter()
             .map(|c| crate::core::contacts::normalize_phone(&c.address))
@@ -1230,8 +1307,9 @@ impl ConversationList {
             }
         }
         st.rebuilding = false;
-        let searching = !st.search.is_empty();
+        let searching = !st.search.trim().is_empty();
         drop(guard);
+        self.update_search_banner();
         if searching {
             self.update_suggestions();
         }
@@ -1255,6 +1333,19 @@ impl ConversationList {
             drop(st);
             self.update_selection_bar(1);
         }
+    }
+}
+
+fn filter_status_label(shown: usize, total: usize) -> String {
+    if shown == 0 {
+        return "No matching chats".to_string();
+    }
+    if total > 0 {
+        let word = if total == 1 { "chat" } else { "chats" };
+        format!("Showing {shown} of {total} {word}")
+    } else {
+        let word = if shown == 1 { "chat" } else { "chats" };
+        format!("Showing {shown} {word}")
     }
 }
 
@@ -1322,5 +1413,14 @@ mod tests {
         assert_eq!(initial("ethan", "123"), "E");
         assert_eq!(initial("", "+1555"), "+");
         assert_eq!(initial("", ""), "?");
+    }
+
+    #[test]
+    fn filter_status_text() {
+        assert_eq!(filter_status_label(0, 291), "No matching chats");
+        assert_eq!(filter_status_label(10, 291), "Showing 10 of 291 chats");
+        assert_eq!(filter_status_label(1, 1), "Showing 1 of 1 chat");
+        assert_eq!(filter_status_label(1, 0), "Showing 1 chat");
+        assert_eq!(filter_status_label(3, 0), "Showing 3 chats");
     }
 }

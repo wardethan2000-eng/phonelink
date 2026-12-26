@@ -414,10 +414,13 @@ impl Window {
         this.add_shortcuts();
         let weak = Rc::downgrade(&this);
         this.window.connect_visible_notify(move |w| {
-            if let Some(this) = weak.upgrade()
-                && w.is_visible()
-            {
-                this.pull_from_phone(sync::CATCH_UP_ON_SHOW_INTERVAL_SECONDS);
+            if let Some(this) = weak.upgrade() {
+                if w.is_visible() {
+                    this.pull_from_phone(sync::CATCH_UP_ON_SHOW_INTERVAL_SECONDS);
+                } else {
+                    // Hiding to the tray starts the next open with the full chat list.
+                    this.messages.clear_search();
+                }
             }
         });
         // Safety net in case a signal is ever missed; events do the real work.
