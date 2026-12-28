@@ -206,6 +206,16 @@ func (c *chats) set(conv *gmproto.Conversation) {
 	c.byID[conv.GetConversationID()] = conv
 }
 
+func (c *chats) replace(convs []*gmproto.Conversation) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	next := make(map[string]*gmproto.Conversation, len(convs))
+	for _, conv := range convs {
+		next[conv.GetConversationID()] = conv
+	}
+	c.byID = next
+}
+
 func (c *chats) get(id string) *gmproto.Conversation {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -338,9 +348,10 @@ func serve(l *link, timeout time.Duration) int {
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	err := l.connect(ctx)
+	complete := false
 	if err == nil {
 		var convs []*gmproto.Conversation
-		if convs, err = l.listAll(ctx); err == nil {
+		if convs, complete, err = l.listAll(ctx); err == nil {
 			for _, c := range convs {
 				state.set(c)
 			}
@@ -357,21 +368,33 @@ func serve(l *link, timeout time.Duration) int {
 	}
 	sort.Strings(me)
 	burst := []any{map[string]any{"event": "ready", "me": me}}
+	var liveIDs []string
 	for _, c := range state.all() {
 		if ev, ok := conversationEvent(c); ok {
 			burst = append(burst, ev)
+			if !ev.Blocked && ev.Conv != "" {
+				liveIDs = append(liveIDs, ev.Conv)
+			}
 		}
+	}
+	if complete && len(liveIDs) > 0 {
+		burst = append(burst, map[string]any{"event": "sync_done", "convs": liveIDs})
 	}
 	out.start(burst)
 
-	refetch := func() {
+	refetch := func() bool {
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
-		if convs, err := l.listAll(ctx); err == nil {
+		if convs, full, err := l.listAll(ctx); err == nil {
+			if full && len(convs) > 0 {
+				state.replace(convs)
+				return true
+			}
 			for _, c := range convs {
 				state.set(c)
 			}
 		}
+		return false
 	}
 	// conversation finds a chat by id, asking the phone if it's new.
 	conversation := func(ctx context.Context, id string) *gmproto.Conversation {
@@ -427,14 +450,21 @@ func serve(l *link, timeout time.Duration) int {
 			if err != nil || len(keys) == 0 {
 				return failed(req.ID, "usage", "no chats given %v", err)
 			}
-			r := deleteChats(ctx, l.cli, keys, req.DryRun, state.all, refetch)
+			r := deleteChats(ctx, l.cli, keys, req.DryRun, state.all, func() { _ = refetch() })
 			return reply{ID: req.ID, OK: r.OK, Results: r.Results}
 		case "list":
-			refetch()
+			full := refetch()
+			var liveIDs []string
 			for _, c := range state.all() {
 				if ev, ok := conversationEvent(c); ok {
 					out.put(ev)
+					if !ev.Blocked && ev.Conv != "" {
+						liveIDs = append(liveIDs, ev.Conv)
+					}
 				}
+			}
+			if full && len(liveIDs) > 0 {
+				out.put(map[string]any{"event": "sync_done", "convs": liveIDs})
 			}
 			return reply{ID: req.ID, OK: true}
 		case "fetch":

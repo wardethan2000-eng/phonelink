@@ -1824,6 +1824,46 @@ impl Messages {
         out
     }
 
+    /// A full list of live chats just finished (`live_tids` are the local
+    /// thread ids currently present in Inbox or Archive on the phone): drop
+    /// cached chats that were deleted or moved to spam on the phone.
+    pub fn gm_prune_missing(&mut self, live_tids: &HashSet<i64>, store: &MessageStore) -> Vec<Effect> {
+        if self.gm.is_none() || live_tids.is_empty() {
+            return Vec::new();
+        }
+        let stale: Vec<i64> = self
+            .index
+            .conversations
+            .values()
+            .filter(|c| c.thread_id >= 0 && !c.thread_ids.iter().any(|t| live_tids.contains(t)))
+            .map(|c| c.thread_id)
+            .collect();
+        let mut out = Vec::new();
+        for tid in &stale {
+            out.extend(self.remove_conversation(*tid, store));
+        }
+        let live_primaries: HashSet<i64> = self.index.conversations.keys().copied().collect();
+        if let Some(gm) = self.gm.as_mut() {
+            gm.chats.retain(|t, _| *t < 0 || live_tids.contains(t));
+            let before_flags = (gm.archived.len(), gm.pinned_phone.len(), gm.muted.len(), gm.pins.len());
+            gm.archived.retain(|t| live_tids.contains(t) || live_primaries.contains(t));
+            gm.pinned_phone.retain(|t| live_tids.contains(t) || live_primaries.contains(t));
+            gm.muted.retain(|t| live_primaries.contains(t));
+            gm.pins.retain(|t, _| live_primaries.contains(t));
+            if (gm.archived.len(), gm.pinned_phone.len(), gm.muted.len(), gm.pins.len()) != before_flags {
+                store.set_meta("gm_archived", &ids_to_meta(gm.archived.iter().copied()));
+                store.set_meta("gm_pinned", &ids_to_meta(gm.pinned_phone.iter().copied()));
+                store.set_meta("gm_muted", &ids_to_meta(gm.muted.iter().copied()));
+                store.set_meta("gm_pins_on", &ids_to_meta(gm.pins.iter().filter(|(_, on)| **on).map(|(t, _)| *t)));
+                store.set_meta("gm_pins_off", &ids_to_meta(gm.pins.iter().filter(|(_, on)| !**on).map(|(t, _)| *t)));
+            }
+        }
+        if !stale.is_empty() && !out.contains(&Effect::RefreshList) {
+            out.push(Effect::RefreshList);
+        }
+        out
+    }
+
     /// A message from Google Messages: new, replayed, fetched, or changed
     /// (delivery, deletion). `thread_id`/`uid` are its local ids.
     pub fn gm_message(
@@ -4091,6 +4131,25 @@ mod tests {
                     attachments: vec![],
                 }]
             );
+        }
+
+        #[test]
+        fn prune_missing_removes_deleted_chats_and_keeps_live_and_drafts() {
+            let mut p = panel();
+            p.chat(&chat("live", &["+13165551111"], false, 2000));
+            p.chat(&chat("gone", &["+13165552222"], false, 1000));
+            let live_tid = p.store.gm_local_id("conv", "live");
+            let gone_tid = p.store.gm_local_id("conv", "gone");
+            // Empty set never wipes cached chats.
+            assert!(p.m.gm_prune_missing(&HashSet::new(), &p.store).is_empty());
+            assert!(p.m.index.get(gone_tid).is_some());
+            // Full sync with only `live` prunes `gone` from memory and store.
+            let live = HashSet::from([live_tid]);
+            let e = p.m.gm_prune_missing(&live, &p.store);
+            assert!(e.contains(&Effect::RefreshList));
+            assert!(p.m.index.get(live_tid).is_some());
+            assert!(p.m.index.get(gone_tid).is_none());
+            assert!(!p.store.load_conversations("gm:3165550000").contains_key(&gone_tid));
         }
     }
 }

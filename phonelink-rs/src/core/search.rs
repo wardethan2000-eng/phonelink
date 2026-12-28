@@ -83,6 +83,19 @@ pub fn fold_query(needle: &str) -> Option<String> {
     if f.is_empty() { None } else { Some(f) }
 }
 
+/// Folded search terms split on whitespace and common group-name separators
+/// (`,`, `;`, `&`, `/`, `|`), so "Mom, Dad" or "Mom Dad" matches "Dad, Mom".
+pub fn query_tokens(needle: &str) -> Vec<String> {
+    let Some(folded) = fold_query(needle) else {
+        return Vec::new();
+    };
+    folded
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '&' | '/' | '|'))
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// A query that looks like part of a phone number ("(316) 555", "+1 316"),
 /// as digits only. Needs at least three digits.
 pub fn digits_query(needle: &str) -> Option<String> {
@@ -205,7 +218,19 @@ impl SearchIndex {
                     first = Some((*uid, folded.find_all(&q)));
                 }
             }
-            let Some((uid, ranges)) = first else { continue };
+            let Some((uid, ranges)) = first else {
+                // Unopened Google Messages chats may have no fetched messages
+                // yet, only their latest preview: search that too.
+                if !conv.last_message.is_empty() {
+                    let folded = fold(&conv.last_message);
+                    if folded.text.contains(q.as_str()) {
+                        let ranges = folded.find_all(&q);
+                        let (snippet, ranges) = snippet(&conv.last_message, &ranges);
+                        out.insert(conv.thread_id, Hit { uid: 0, count: 1, snippet, ranges });
+                    }
+                }
+                continue;
+            };
             let body = conv.messages.iter().find(|m| m.uid == uid).map_or("", |m| m.body.as_str());
             let (snippet, ranges) = snippet(body, &ranges);
             out.insert(conv.thread_id, Hit { uid, count, snippet, ranges });
@@ -437,5 +462,25 @@ mod tests {
         let text = "a <b> & party";
         let ranges = fold(text).find_all("party");
         assert_eq!(bold_markup(text, &ranges), "a &lt;b&gt; &amp; <b>party</b>");
+    }
+
+    #[test]
+    fn query_tokens_ignore_commas_and_separators() {
+        assert_eq!(query_tokens("Mom, Dad"), vec!["mom", "dad"]);
+        assert_eq!(query_tokens("Mom & Dad"), vec!["mom", "dad"]);
+        assert_eq!(query_tokens("Mom,"), vec!["mom"]);
+        assert!(query_tokens("  ,  ").is_empty());
+    }
+
+    #[test]
+    fn search_matches_last_message_preview_when_unfetched() {
+        let mut c = conv(42, "+13165551234", vec![]);
+        c.last_message = "See you at the lake house".into();
+        let mut idx = SearchIndex::default();
+        let hits = idx.search([&c], "lake");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[&42].uid, 0);
+        assert_eq!(hits[&42].count, 1);
+        assert_eq!(matched(&hits[&42].snippet, &hits[&42].ranges), ["lake"]);
     }
 }

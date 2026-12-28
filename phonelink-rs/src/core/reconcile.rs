@@ -342,7 +342,7 @@ impl ConversationIndex {
         let body_for_latest = msg.body.clone();
         let mut message_added = false;
         if msg.uid != 0 && conv.messages.iter().all(|m| m.uid != msg.uid) {
-            std::sync::Arc::make_mut(&mut conv.messages).push(msg);
+            insert_sorted(std::sync::Arc::make_mut(&mut conv.messages), msg);
             message_added = true;
         }
 
@@ -365,6 +365,9 @@ impl ConversationIndex {
         conv.identity = conversation_key(&conv.addresses, &conv.address, &self.self_key, conv.thread_id);
         if conv.thread_ids.is_empty() {
             conv.thread_ids = vec![conv.thread_id];
+        }
+        if !conv.messages.is_sorted_by_key(|m| (m.date, m.uid)) {
+            std::sync::Arc::make_mut(&mut conv.messages).sort_by_key(|m| (m.date, m.uid));
         }
 
         match self.identity_to_primary.get(&conv.identity).copied() {
@@ -440,11 +443,16 @@ impl ConversationIndex {
         };
         let other_msgs = std::sync::Arc::unwrap_or_clone(other.messages);
         let prim_msgs = std::sync::Arc::make_mut(&mut primary.messages);
+        let mut added = false;
         for m in other_msgs {
             if m.uid != 0 && !existing.contains(&m.uid) {
                 existing.insert(m.uid);
                 prim_msgs.push(m);
+                added = true;
             }
+        }
+        if added && !prim_msgs.is_sorted_by_key(|m| (m.date, m.uid)) {
+            prim_msgs.sort_by_key(|m| (m.date, m.uid));
         }
         for tid in other_threads {
             if !primary.thread_ids.contains(&tid) {
@@ -461,6 +469,18 @@ impl ConversationIndex {
             primary.is_read = false;
         }
     }
+}
+
+/// Keep a conversation's messages oldest-first by `(date, uid)`.
+/// Live messages arrive at the end (O(1) push); fetched history arrives
+/// newest-first or out of order and inserts in its chronological spot.
+fn insert_sorted(msgs: &mut Vec<SmsMessage>, msg: SmsMessage) {
+    if msgs.last().is_none_or(|last| (last.date, last.uid) <= (msg.date, msg.uid)) {
+        msgs.push(msg);
+        return;
+    }
+    let idx = msgs.partition_point(|m| (m.date, m.uid) <= (msg.date, msg.uid));
+    msgs.insert(idx, msg);
 }
 
 #[cfg(test)]
@@ -720,5 +740,31 @@ mod tests {
         assert!(idx.set_self_key("3169990000"));
         idx.reindex();
         assert_eq!(idx.conversations.len(), 1);
+    }
+
+    #[test]
+    fn test_ingest_and_absorb_keep_messages_oldest_first() {
+        let mut idx = ConversationIndex::new();
+        // Simulate Google Messages fetch returning messages newest-first.
+        put(&mut idx, msg(3, 10, &["3165551111"], 300));
+        put(&mut idx, msg(2, 10, &["3165551111"], 200));
+        put(&mut idx, msg(1, 10, &["3165551111"], 100));
+        let dates: Vec<i64> = idx.get(10).unwrap().messages.iter().map(|m| m.date).collect();
+        assert_eq!(dates, vec![100, 200, 300]);
+
+        // Merging a second thread with interleaved timestamps stays sorted.
+        idx.register(Conversation {
+            thread_id: 20,
+            address: "+13165551111".into(),
+            addresses: vec!["+13165551111".into()],
+            last_date: 250,
+            messages: std::sync::Arc::new(vec![
+                SmsMessage { uid: 5, date: 250, thread_id: 20, ..Default::default() },
+                SmsMessage { uid: 4, date: 150, thread_id: 20, ..Default::default() },
+            ]),
+            ..Default::default()
+        });
+        let dates: Vec<i64> = idx.get(10).unwrap().messages.iter().map(|m| m.date).collect();
+        assert_eq!(dates, vec![100, 150, 200, 250, 300]);
     }
 }

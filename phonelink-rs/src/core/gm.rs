@@ -242,6 +242,9 @@ pub enum Incoming {
     Ready { me: Vec<String> },
     /// A chat (sent for every chat after `Ready`, then whenever one changes).
     Conversation(GmConversation),
+    /// A full conversation list just finished; `convs` are every live chat id
+    /// currently on the phone (Inbox + Archive), so stale local rows can be pruned.
+    SyncDone { convs: Vec<String> },
     /// A new or changed message.
     Message(GmMessage),
     /// Another browser took the web session.
@@ -309,6 +312,16 @@ pub fn parse_line(line: &str) -> Option<Incoming> {
                 .collect(),
         }),
         Some("conversation") => serde_json::from_value(v).ok().map(Incoming::Conversation),
+        Some("sync_done") => Some(Incoming::SyncDone {
+            convs: v
+                .get("convs")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+        }),
         Some("message") => serde_json::from_value(v).ok().map(Incoming::Message),
         Some("typing") => Some(Incoming::Typing {
             conv: s("conv"),

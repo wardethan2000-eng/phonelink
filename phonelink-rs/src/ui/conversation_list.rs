@@ -139,12 +139,18 @@ fn display_text(c: &Conversation) -> String {
 struct SearchQuery<'a> {
     raw: &'a str,
     folded: Option<String>,
+    tokens: Vec<String>,
     digits: Option<String>,
 }
 
 impl<'a> SearchQuery<'a> {
     fn new(raw: &'a str) -> Self {
-        Self { raw, folded: search::fold_query(raw), digits: search::digits_query(raw) }
+        Self {
+            raw,
+            folded: search::fold_query(raw),
+            tokens: search::query_tokens(raw),
+            digits: search::digits_query(raw),
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -157,6 +163,9 @@ impl<'a> SearchQuery<'a> {
 struct Summary {
     name: String,
     folded_name: Option<String>,
+    /// Folded resolved names of every member, so searching "Mom, Dad" finds
+    /// "Dad, Mom" as well as custom-named groups like "Family".
+    folded_members: Option<String>,
     address: String,
     address_lower: String,
     /// Normalized digits of every member's number, precomputed for search.
@@ -172,9 +181,25 @@ struct Summary {
 }
 
 impl Summary {
-    fn of(c: &Conversation, flags: ChatFlags, now: chrono::DateTime<chrono::Local>) -> Self {
+    fn of(
+        c: &Conversation,
+        flags: ChatFlags,
+        contacts: &HashMap<String, String>,
+        now: chrono::DateTime<chrono::Local>,
+    ) -> Self {
         let name = display_text(c);
         let folded_name = search::fold_query(&name);
+        let folded_members = if c.addresses.is_empty() {
+            None
+        } else {
+            let joined = c
+                .addresses
+                .iter()
+                .map(|a| crate::core::contacts::resolve_name(contacts, a))
+                .collect::<Vec<_>>()
+                .join(" ");
+            search::fold_query(&joined)
+        };
         let address_lower = c.address.to_lowercase();
         let normalized_addresses = c.addresses.iter().map(|a| crate::core::contacts::normalize_phone(a)).collect();
         Self {
@@ -182,6 +207,7 @@ impl Summary {
             muted: flags.muted,
             name,
             folded_name,
+            folded_members,
             address: c.address.clone(),
             address_lower,
             normalized_addresses,
@@ -193,14 +219,30 @@ impl Summary {
         }
     }
 
-    /// Matches by name or number (message text is [`Hit`]s).
+    /// Matches by name, member names, or number (message text is [`Hit`]s).
     fn matches(&self, query: &SearchQuery<'_>) -> bool {
         let Some(q) = query.folded.as_deref() else {
             return true;
         };
-        self.folded_name.as_deref().is_some_and(|n| n.contains(q))
+        if self.folded_name.as_deref().is_some_and(|n| n.contains(q))
+            || self.folded_members.as_deref().is_some_and(|m| m.contains(q))
             || self.address_lower.contains(q)
             || query.digits.as_deref().is_some_and(|d| self.normalized_addresses.iter().any(|a| a.contains(d)))
+        {
+            return true;
+        }
+        if !query.tokens.is_empty() {
+            return query.tokens.iter().all(|tok| {
+                self.folded_name.as_deref().is_some_and(|n| n.contains(tok.as_str()))
+                    || self.folded_members.as_deref().is_some_and(|m| m.contains(tok.as_str()))
+                    || self.address_lower.contains(tok.as_str())
+                    || {
+                        let d = crate::core::contacts::normalize_phone(tok);
+                        d.len() >= 3 && self.normalized_addresses.iter().any(|a| a.contains(&d))
+                    }
+            });
+        }
+        false
     }
 }
 
@@ -230,8 +272,13 @@ struct Row {
 }
 
 impl Row {
-    fn new(c: &Conversation, flags: ChatFlags, now: chrono::DateTime<chrono::Local>) -> Self {
-        let summary = Summary::of(c, flags, now);
+    fn new(
+        c: &Conversation,
+        flags: ChatFlags,
+        contacts: &HashMap<String, String>,
+        now: chrono::DateTime<chrono::Local>,
+    ) -> Self {
+        let summary = Summary::of(c, flags, contacts, now);
         let row = gtk::ListBoxRow::new();
         let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         hbox.set_margin_top(10);
@@ -1363,7 +1410,7 @@ impl ConversationList {
         let st = self.state.borrow();
         let row = st.rows.get(&thread_id)?;
         let (uid, _, _) = row.showing_hit.as_ref()?;
-        Some((st.search.clone(), *uid))
+        (*uid != 0).then(|| (st.search.clone(), *uid))
     }
 
     /// Show `conversations` (any order; sorted newest first here), updating
@@ -1418,7 +1465,7 @@ impl ConversationList {
                 budget -= 1;
             }
             let flags = st.flags.get(&tid).copied().unwrap_or_default();
-            let summary = Summary::of(c, flags, now);
+            let summary = Summary::of(c, flags, &st.contacts, now);
             // A different avatar means a new row.
             if st.rows.get(&tid).is_some_and(|r| r.summary.avatar_key != summary.avatar_key)
                 && let Some(old) = st.rows.remove(&tid)
@@ -1435,7 +1482,7 @@ impl ConversationList {
                     }
                 }
                 None => {
-                    let row = Row::new(c, flags, now);
+                    let row = Row::new(c, flags, &st.contacts, now);
                     self.listbox.insert(&row.row, pos as i32);
                     st.order.insert(pos, tid);
                     st.rows.insert(tid, row);
@@ -1602,5 +1649,35 @@ mod tests {
         assert_eq!(next_visible_index(Some(0), 5, -1), Some(0));
         assert_eq!(next_visible_index(Some(4), 5, 1), Some(4));
         assert_eq!(next_visible_index(Some(4), 5, -1), Some(3));
+    }
+
+    #[test]
+    fn group_search_matches_any_word_order_and_member_names() {
+        let contacts = HashMap::from([
+            ("3165551111".to_string(), "Mom".to_string()),
+            ("3165552222".to_string(), "Dad".to_string()),
+            ("3165553333".to_string(), "Karsen".to_string()),
+        ]);
+        let now = chrono::Local::now();
+        let make = |name: &str, addrs: &[&str]| {
+            let mut c = Conversation::new(1);
+            c.display_name = name.into();
+            c.address = addrs.first().copied().unwrap_or("").into();
+            c.addresses = addrs.iter().map(|s| s.to_string()).collect();
+            Summary::of(&c, ChatFlags::default(), &contacts, now)
+        };
+
+        let dad_mom = make("Dad, Mom", &["+13165552222", "+13165551111"]);
+        let family = make("Family", &["+13165551111", "+13165552222", "+13165553333"]);
+        let mom_only = make("Mom", &["+13165551111"]);
+        let karsen_num = make("Karsen, (316) 734-1318", &["+13165553333", "+13167341318"]);
+
+        assert!(dad_mom.matches(&SearchQuery::new("Mom, Dad")));
+        assert!(dad_mom.matches(&SearchQuery::new("Mom Dad")));
+        assert!(dad_mom.matches(&SearchQuery::new("Mom,")));
+        assert!(family.matches(&SearchQuery::new("Mom, Dad")));
+        assert!(family.matches(&SearchQuery::new("Karsen")));
+        assert!(!mom_only.matches(&SearchQuery::new("Mom, Dad")));
+        assert!(karsen_num.matches(&SearchQuery::new("Karsen 734")));
     }
 }

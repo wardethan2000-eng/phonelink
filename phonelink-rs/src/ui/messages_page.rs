@@ -965,7 +965,9 @@ impl MessagesPage {
                 }
                 self.inner.borrow_mut().m.set_reachable(true);
             }
-            e @ (Incoming::Conversation(_) | Incoming::Message(_)) if gm_source => self.gm_enqueue(e),
+            e @ (Incoming::Conversation(_) | Incoming::Message(_) | Incoming::SyncDone { .. }) if gm_source => {
+                self.gm_enqueue(e)
+            }
             Incoming::Conversation(c) => {
                 // KDE Connect is the source: only read state comes from here.
                 if c.unread {
@@ -984,7 +986,7 @@ impl MessagesPage {
                 };
                 self.run(effects);
             }
-            Incoming::Message(_) | Incoming::Reply(_) | Incoming::Typing { .. } => {}
+            Incoming::Message(_) | Incoming::Reply(_) | Incoming::Typing { .. } | Incoming::SyncDone { .. } => {}
             Incoming::Inactive => {
                 if gm_source {
                     self.show_gm_banner("Google Messages is open in another browser", Some("Use here"));
@@ -1248,6 +1250,11 @@ impl MessagesPage {
                             let tid = store.gm_local_id("conv", &c.conv);
                             effects.extend(m.gm_conversation(c, tid, store, settings));
                         }
+                        Incoming::SyncDone { convs } => {
+                            let live: std::collections::HashSet<i64> =
+                                convs.iter().filter_map(|id| store.gm_known("conv", id)).collect();
+                            effects.extend(m.gm_prune_missing(&live, store));
+                        }
                         Incoming::Message(msg) => {
                             let tid = store.gm_local_id("conv", &msg.conv);
                             let known = store.gm_known("msg", &msg.msg);
@@ -1456,7 +1463,7 @@ impl MessagesPage {
                     }
                     let effects =
                         this.inner.borrow_mut().m.gm_page(&conv_for_page, r.cursor.clone(), false, r.messages.len());
-                    for mut m in r.messages {
+                    for mut m in r.messages.into_iter().rev() {
                         m.old = true;
                         this.gm_enqueue(crate::core::gm::Incoming::Message(m));
                     }
@@ -1483,7 +1490,7 @@ impl MessagesPage {
                 // A failed page ends paging for now (the cursor stays).
                 let cursor = if r.ok { r.cursor.clone() } else { Some(cursor) };
                 let got = if r.ok { r.messages.len() } else { 1 };
-                for mut m in r.messages {
+                for mut m in r.messages.into_iter().rev() {
                     m.old = true;
                     this.gm_enqueue(crate::core::gm::Incoming::Message(m));
                 }

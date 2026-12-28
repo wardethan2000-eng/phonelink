@@ -370,19 +370,52 @@ func (l *link) connect(ctx context.Context) error {
 	return nil
 }
 
-// listAll: every chat in the inbox and the archive.
-func (l *link) listAll(ctx context.Context) ([]*gmproto.Conversation, error) {
+// listAll: every chat in the inbox and the archive, following page cursors
+// so phones with more chats than Google's per-page cap aren't truncated.
+// complete is true when every folder finished without a mid-paging error.
+func (l *link) listAll(ctx context.Context) ([]*gmproto.Conversation, bool, error) {
+	const pageLimit = 25
 	var convs []*gmproto.Conversation
+	seen := map[string]bool{}
+	complete := true
 	for _, folder := range []gmproto.ListConversationsRequest_Folder{
 		gmproto.ListConversationsRequest_INBOX, gmproto.ListConversationsRequest_ARCHIVE,
 	} {
-		resp, err := l.cli.ListConversations(ctx, &gmproto.ListConversationsRequest{Count: 1000, Folder: folder})
-		if err != nil {
-			return nil, fmt.Errorf("list conversations: %w", err)
+		var cur *gmproto.Cursor
+		for page := 0; page < pageLimit; page++ {
+			resp, err := l.cli.ListConversations(ctx, &gmproto.ListConversationsRequest{
+				Count:  1000,
+				Folder: folder,
+				Cursor: cur,
+			})
+			if err != nil {
+				if page > 0 {
+					l.logger.Warn().Err(err).Int("page", page).Msg("stopping conversation paging")
+					complete = false
+					break
+				}
+				return nil, false, fmt.Errorf("list conversations: %w", err)
+			}
+			added := 0
+			for _, c := range resp.GetConversations() {
+				id := c.GetConversationID()
+				if id != "" && !seen[id] {
+					seen[id] = true
+					convs = append(convs, c)
+					added++
+				}
+			}
+			next := resp.GetCursor()
+			if next == nil || (next.GetLastItemID() == "" && next.GetLastItemTimestamp() == 0) || added == 0 {
+				break
+			}
+			if cur != nil && next.GetLastItemID() == cur.GetLastItemID() && next.GetLastItemTimestamp() == cur.GetLastItemTimestamp() {
+				break
+			}
+			cur = next
 		}
-		convs = append(convs, resp.GetConversations()...)
 	}
-	return convs, nil
+	return convs, complete, nil
 }
 
 // deleteTargetNumber picks the participant number Google's DeleteConversation
@@ -507,7 +540,7 @@ func main() {
 	}
 	// ClientReady carries only the newest chats; ask for more if needed.
 	fetchAll := func() {
-		all, err := l.listAll(ctx)
+		all, _, err := l.listAll(ctx)
 		if err != nil {
 			fail("connect_failed", "%v", err)
 		}
