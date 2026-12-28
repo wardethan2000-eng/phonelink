@@ -466,6 +466,10 @@ struct Bubble {
     message: SmsMessage,
     /// The route it was drawn with (a delivery change redraws it).
     route: Option<SendRoute>,
+    /// The sender label drawn above this bubble in a group chat, if any.
+    sender: Option<String>,
+    /// Sender label widget (kept so a lazily-added quote inserts below it).
+    sender_label: Option<gtk::Label>,
     /// "Replying to …" above the bubble (created lazily only when present).
     quote_slot: RefCell<Option<gtk::Box>>,
     /// Reaction chips under it (created lazily only when present).
@@ -478,7 +482,13 @@ struct Bubble {
 type SharedExtras = Rc<RefCell<Option<Extras>>>;
 
 impl Bubble {
-    fn new(msg: &SmsMessage, show_time: bool, route: Option<SendRoute>, actions: &BubbleActions) -> Rc<Self> {
+    fn new(
+        msg: &SmsMessage,
+        show_time: bool,
+        route: Option<SendRoute>,
+        sender: Option<String>,
+        actions: &BubbleActions,
+    ) -> Rc<Self> {
         let sent = msg.is_sent();
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 1);
         widget.set_halign(if sent { gtk::Align::End } else { gtk::Align::Start });
@@ -487,6 +497,23 @@ impl Bubble {
         widget.set_margin_start(if sent { 48 } else { 12 });
         widget.set_margin_end(if sent { 12 } else { 48 });
         let side = if sent { gtk::Align::End } else { gtk::Align::Start };
+
+        let sender_label = sender.as_deref().filter(|s| !s.is_empty()).map(|name| {
+            let label = gtk::Label::new(Some(name));
+            label.set_halign(gtk::Align::Start);
+            label.set_xalign(0.0);
+            label.set_ellipsize(pango::EllipsizeMode::End);
+            label.set_max_width_chars(32);
+            label.set_single_line_mode(true);
+            label.set_margin_start(16);
+            label.set_margin_end(12);
+            label.set_margin_bottom(1);
+            label.add_css_class("caption");
+            label.add_css_class("message-sender");
+            label.add_css_class(&format!("sender-hue-{}", super::conversation_list::contact_hue_index(name)));
+            widget.append(&label);
+            label
+        });
 
         let extras = SharedExtras::default();
         let frame = gtk::Box::new(gtk::Orientation::Vertical, 3);
@@ -559,6 +586,8 @@ impl Bubble {
             route_tag,
             message: msg.clone(),
             route,
+            sender,
+            sender_label,
             quote_slot: RefCell::new(None),
             reactions_slot: RefCell::new(None),
             extras,
@@ -676,7 +705,10 @@ impl Bubble {
                 quote.add_controller(click);
             }
             slot.append(&quote);
-            self.widget.prepend(&slot);
+            match &self.sender_label {
+                Some(label) => self.widget.insert_child_after(&slot, Some(label)),
+                None => self.widget.prepend(&slot),
+            }
             *self.quote_slot.borrow_mut() = Some(slot);
         }
         if !e.reactions.is_empty() {
@@ -1252,11 +1284,49 @@ fn save_as(widget: &gtk::Widget, path: &Path, file_name: &str) {
     });
 }
 
+fn sender_lookup_key(address: &str) -> String {
+    let key = crate::core::reconcile::phone_key(address);
+    if key.is_empty() { address.trim().to_lowercase() } else { key }
+}
+
+fn same_sender(a: &SmsMessage, b: &SmsMessage) -> bool {
+    if a.is_sent() != b.is_sent() {
+        return false;
+    }
+    if a.is_sent() {
+        return true;
+    }
+    let ka = sender_lookup_key(&a.address);
+    let kb = sender_lookup_key(&b.address);
+    !ka.is_empty() && ka == kb
+}
+
+/// The sender name to show above `m` in a group chat, or `None` when it
+/// shouldn't show (1:1 chat, my own message, continuing the same person's
+/// run with no time break in between, or no address on the message).
+pub fn group_sender_label(
+    is_group: bool,
+    prev: Option<&SmsMessage>,
+    m: &SmsMessage,
+    after_time_line: bool,
+    sender_names: &HashMap<String, String>,
+) -> Option<String> {
+    if !is_group || m.is_sent() || m.address.is_empty() {
+        return None;
+    }
+    if !after_time_line && prev.is_some_and(|p| same_sender(p, m)) {
+        return None;
+    }
+    let key = sender_lookup_key(&m.address);
+    let name = sender_names.get(&key).map(String::as_str).unwrap_or(&m.address).trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
 /// A little more room where the other side starts talking (or, in a
 /// group, someone else); runs from one person stay close together.
 fn mark_turn(b: &Bubble, prev: Option<&SmsMessage>) {
     let Some(prev) = prev else { return };
-    if prev.is_sent() != b.message.is_sent() || (!prev.is_sent() && prev.address != b.message.address) {
+    if !same_sender(prev, &b.message) {
         b.widget.set_margin_top(super::scale::px(10));
     }
 }
@@ -1294,11 +1364,14 @@ struct Draft {
 #[derive(Default)]
 struct State {
     thread_id: Option<i64>,
+    is_group: bool,
     window: usize,
     /// The whole thread, oldest first (shared with `Conversation`, zero-copy).
     all: Arc<Vec<SmsMessage>>,
     /// How each message sent from this app left it.
     routes: std::collections::HashMap<i64, SendRoute>,
+    /// Resolved sender names for the open group chat, keyed by `sender_lookup_key`.
+    sender_names: HashMap<String, String>,
     rendered: HashSet<i64>,
     last_rendered_date: i64,
     window_first_date: i64,
@@ -2569,7 +2642,11 @@ impl ThreadView {
             "Unknown"
         };
         self.contact.set_label(shown);
-        self.address.set_label(if name.is_empty() || name == &conv.address { "" } else { &conv.address });
+        self.address.set_label(if conv.is_group() || name.is_empty() || name == &conv.address {
+            ""
+        } else {
+            &conv.address
+        });
     }
 
     /// Show `conv`, doing as little as possible: new messages at the bottom
@@ -2580,9 +2657,29 @@ impl ThreadView {
         self: &Rc<Self>,
         conv: &Conversation,
         route: &dyn Fn(i64) -> Option<SendRoute>,
+        sender_name: &dyn Fn(&str) -> String,
         extras: Option<HashMap<i64, Extras>>,
     ) {
         self.set_header(conv);
+        let is_group = conv.is_group();
+        let mut new_sender_names = HashMap::new();
+        if is_group {
+            let mut seen_raw: HashSet<&str> = HashSet::new();
+            for addr in conv
+                .addresses
+                .iter()
+                .map(String::as_str)
+                .chain(conv.messages.iter().filter(|m| !m.is_sent()).map(|m| m.address.as_str()))
+                .filter(|a| !a.is_empty())
+            {
+                if seen_raw.insert(addr) {
+                    let key = sender_lookup_key(addr);
+                    if !key.is_empty() {
+                        new_sender_names.entry(key).or_insert_with(|| sender_name(addr));
+                    }
+                }
+            }
+        }
         let same = self.state.borrow().thread_id == Some(conv.thread_id)
             && self.widget.visible_child_name().as_deref() == Some("thread");
         let changed = self.state.borrow().thread_id != Some(conv.thread_id);
@@ -2593,8 +2690,10 @@ impl ThreadView {
             }
             self.restore_draft(conv.thread_id);
         }
-        {
+        let senders_changed = {
             let mut st = self.state.borrow_mut();
+            let senders_changed = st.is_group != is_group
+                || (is_group && st.sender_names.iter().any(|(k, old)| new_sender_names.get(k) != Some(old)));
             if changed {
                 st.window = THREAD_WINDOW;
                 st.thread_id = Some(conv.thread_id);
@@ -2607,11 +2706,14 @@ impl ThreadView {
                 self.reply_bar.set_visible(false);
                 self.typing_row.set_visible(false);
             }
+            st.is_group = is_group;
+            st.sender_names = new_sender_names;
             if let Some(ex) = extras {
                 st.extras = ex;
             }
             st.routes = conv.messages.iter().filter_map(|m| route(m.uid).map(|r| (m.uid, r))).collect();
-        }
+            senders_changed
+        };
         if !same {
             let pending = {
                 let mut st = self.state.borrow_mut();
@@ -2637,7 +2739,7 @@ impl ThreadView {
                 .collect();
             let removed = st.rendered.iter().any(|u| !current.contains(u));
             let out_of_order = new.iter().any(|m| m.date < st.last_rendered_date);
-            (removed || out_of_order, new)
+            (removed || out_of_order || senders_changed, new)
         };
         self.state.borrow_mut().all = timeline;
         if rebuild {
@@ -2680,11 +2782,20 @@ impl ThreadView {
         let was_pinned = self.state.borrow().pinned;
         self.state.borrow_mut().anchor_from_bottom = None;
         self.clear();
-        let (shown, hidden, routes, more, loading, has_reveal) = {
+        let (shown, hidden, routes, is_group, sender_names, more, loading, has_reveal) = {
             let st = self.state.borrow();
             let start = st.all.len().saturating_sub(st.window);
             let shown = Rc::new(st.all[start..].to_vec());
-            (shown, start, st.routes.clone(), st.more_on_phone, st.loading_older, st.reveal.is_some())
+            (
+                shown,
+                start,
+                st.routes.clone(),
+                st.is_group,
+                Rc::new(st.sender_names.clone()),
+                st.more_on_phone,
+                st.loading_older,
+                st.reveal.is_some(),
+            )
         };
         if hidden > 0 || more {
             let btn = gtk::Button::with_label(&self.earlier_text(hidden));
@@ -2710,12 +2821,15 @@ impl ThreadView {
         let mut bubbles = Vec::with_capacity(first);
         for i in split..shown.len() {
             let m = &shown[i];
-            if let Some(line) = time_line(i.checked_sub(1).map(|j| &shown[j]), m, today) {
-                self.messages_box.append(&date_separator(&line));
+            let prev = i.checked_sub(1).map(|j| &shown[j]);
+            let line = time_line(prev, m, today);
+            if let Some(line) = &line {
+                self.messages_box.append(&date_separator(line));
             }
             let newest = i + 1 == shown.len();
-            let b = self.make_bubble(m, newest, routes.get(&m.uid).copied());
-            mark_turn(&b, i.checked_sub(1).map(|j| &shown[j]));
+            let sender = group_sender_label(is_group, prev, m, line.is_some(), &sender_names);
+            let b = self.make_bubble(m, newest, routes.get(&m.uid).copied(), sender);
+            mark_turn(&b, prev);
             self.messages_box.append(&b.widget);
             bubbles.push(b);
         }
@@ -2740,7 +2854,7 @@ impl ThreadView {
                 self.scroll.set_opacity(0.0);
             }
             self.state.borrow_mut().pinned = true;
-            self.build_older(shown, routes, split, generation, wait_for_batches);
+            self.build_older(shown, routes, is_group, sender_names, split, generation, wait_for_batches);
         }
         self.widget.set_visible_child_name("thread");
         if !keep_scroll {
@@ -2762,10 +2876,13 @@ impl ThreadView {
     /// Add `shown[..upto]` above what is built, newest first, a batch per
     /// low-priority idle callback (after the first visible frame paints),
     /// until done or the chat is rebuilt.
+    #[allow(clippy::too_many_arguments)]
     fn build_older(
         self: &Rc<Self>,
         shown: Rc<Vec<SmsMessage>>,
         routes: std::collections::HashMap<i64, SendRoute>,
+        is_group: bool,
+        sender_names: Rc<HashMap<String, String>>,
         upto: usize,
         generation: u64,
         reveal_when_done: bool,
@@ -2799,11 +2916,14 @@ impl ThreadView {
             let mut batch = Vec::with_capacity(k - j);
             for i in j..k {
                 let m = &shown[i];
-                if let Some(line) = time_line(i.checked_sub(1).map(|x| &shown[x]), m, today) {
-                    put(date_separator(&line).upcast_ref());
+                let prev = i.checked_sub(1).map(|x| &shown[x]);
+                let line = time_line(prev, m, today);
+                if let Some(line) = &line {
+                    put(date_separator(line).upcast_ref());
                 }
-                let b = this.make_bubble(m, false, routes.get(&m.uid).copied());
-                mark_turn(&b, i.checked_sub(1).map(|x| &shown[x]));
+                let sender = group_sender_label(is_group, prev, m, line.is_some(), &sender_names);
+                let b = this.make_bubble(m, false, routes.get(&m.uid).copied(), sender);
+                mark_turn(&b, prev);
                 put(b.widget.upcast_ref());
                 batch.push(b);
             }
@@ -2873,7 +2993,7 @@ impl ThreadView {
         };
         for (i, m) in changed {
             let old = self.state.borrow().bubbles[i].clone();
-            let fresh = self.make_bubble(&m, old.revealer.reveals_child(), route(m.uid));
+            let fresh = self.make_bubble(&m, old.revealer.reveals_child(), route(m.uid), old.sender.clone());
             fresh.widget.set_margin_top(old.widget.margin_top());
             self.messages_box.insert_child_after(&fresh.widget, Some(&old.widget));
             self.messages_box.remove(&old.widget);
@@ -3169,10 +3289,15 @@ impl ThreadView {
         if let Some(prev) = &prev {
             prev.set_timestamp_visible(false);
         }
-        if let Some(line) = time_line(prev.as_ref().map(|b| &b.message), m, today()) {
-            self.messages_box.append(&date_separator(&line));
+        let line = time_line(prev.as_ref().map(|b| &b.message), m, today());
+        if let Some(line) = &line {
+            self.messages_box.append(&date_separator(line));
         }
-        let b = self.make_bubble(m, true, route);
+        let sender = {
+            let st = self.state.borrow();
+            group_sender_label(st.is_group, prev.as_ref().map(|b| &b.message), m, line.is_some(), &st.sender_names)
+        };
+        let b = self.make_bubble(m, true, route, sender);
         mark_turn(&b, prev.as_ref().map(|p| &p.message));
         self.messages_box.append(&b.widget);
         self.rendered(vec![m.uid]);
@@ -3187,8 +3312,14 @@ impl ThreadView {
         glib::idle_add_local_once(move || adj.set_value(adj.upper()));
     }
 
-    fn make_bubble(self: &Rc<Self>, m: &SmsMessage, show_time: bool, route: Option<SendRoute>) -> Rc<Bubble> {
-        let b = Bubble::new(m, show_time, route, &self.actions);
+    fn make_bubble(
+        self: &Rc<Self>,
+        m: &SmsMessage,
+        show_time: bool,
+        route: Option<SendRoute>,
+        sender: Option<String>,
+    ) -> Rc<Bubble> {
+        let b = Bubble::new(m, show_time, route, sender, &self.actions);
         let extras = self.state.borrow().extras.get(&m.uid).cloned();
         if extras.is_some() {
             b.set_extras(extras.as_ref(), &self.actions, &self.jumper());
@@ -3401,5 +3532,42 @@ mod tests {
         assert_eq!(preview_size(100, 80), (100, 80));
         let att = Attachment { file_name: "IMG 1".into(), mime_type: "image/png".into(), ..Default::default() };
         assert_eq!(attachment_name(&att), "IMG_1.png");
+    }
+
+    #[test]
+    fn group_sender_labels_follow_turns_and_time_breaks() {
+        use crate::core::models::{MSG_TYPE_RECEIVED, MSG_TYPE_SENT};
+        let rx = |addr: &str| SmsMessage { address: addr.into(), msg_type: MSG_TYPE_RECEIVED, ..Default::default() };
+        let tx = |addr: &str| SmsMessage { address: addr.into(), msg_type: MSG_TYPE_SENT, ..Default::default() };
+        let names = HashMap::from([
+            ("3165551111".to_string(), "Alice Smith".to_string()),
+            ("3165552222".to_string(), "Bob Jones".to_string()),
+        ]);
+
+        let a1 = rx("+1 (316) 555-1111");
+        let a2 = rx("3165551111");
+        let b1 = rx("+13165552222");
+        let me = tx("+13165551111");
+        let unknown = rx("+13165559999");
+        let empty = rx("");
+
+        // 1:1 chats never show sender labels.
+        assert_eq!(group_sender_label(false, None, &a1, true, &names), None);
+
+        // First received message in a group shows the sender's resolved name.
+        assert_eq!(group_sender_label(true, None, &a1, true, &names).as_deref(), Some("Alice Smith"));
+        // Same sender in a different number format continues the run: no repeat.
+        assert_eq!(group_sender_label(true, Some(&a1), &a2, false, &names), None);
+        // Same sender after a time separator repeats the name.
+        assert_eq!(group_sender_label(true, Some(&a1), &a2, true, &names).as_deref(), Some("Alice Smith"));
+        // Different sender starts a new run with their name.
+        assert_eq!(group_sender_label(true, Some(&a2), &b1, false, &names).as_deref(), Some("Bob Jones"));
+        // Sent messages never show a sender label.
+        assert_eq!(group_sender_label(true, Some(&b1), &me, false, &names), None);
+        // Received message after my own shows the sender again.
+        assert_eq!(group_sender_label(true, Some(&me), &b1, false, &names).as_deref(), Some("Bob Jones"));
+        // Unknown numbers fall back to the address; empty addresses stay hidden.
+        assert_eq!(group_sender_label(true, Some(&b1), &unknown, false, &names).as_deref(), Some("+13165559999"));
+        assert_eq!(group_sender_label(true, Some(&b1), &empty, false, &names), None);
     }
 }

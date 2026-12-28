@@ -1711,9 +1711,11 @@ impl Messages {
                 }
             }
         }
+        let mut names_added = false;
         for (norm, name) in new_names {
             if resolve_name(&self.contact_map, &norm) == norm {
                 self.contact_map.insert(norm, name);
+                names_added = true;
             }
         }
         if let Some(gm) = self.gm.as_mut() {
@@ -1774,6 +1776,9 @@ impl Messages {
         let primary = self.index.primary_for(thread_id);
         let active = self.active == Some(primary);
         let mut out = vec![Effect::RefreshList];
+        if names_added && let Some(open) = self.active {
+            out.push(Effect::ShowThread(open));
+        }
         let merged = !self.index.secondary_threads(primary).is_empty();
         let before = self
             .index
@@ -1833,10 +1838,28 @@ impl Messages {
         let (Some(dev), Some(gm)) = (self.device_id.clone(), self.gm.as_mut()) else {
             return Vec::new();
         };
+        let mut learned_name = None;
+        if !m.from_me && !m.name.is_empty() && !m.from.is_empty() && !m.from.contains('@') {
+            let norm = normalize_phone(&m.from);
+            if !norm.is_empty() {
+                gm.names.insert(norm.clone(), m.name.clone());
+                learned_name = Some((norm, m.name.clone()));
+            }
+        }
         let members = match gm.chats.get(&thread_id) {
             Some(c) => c.members.clone(),
             None if !m.from.is_empty() => vec![m.from.clone()],
             None => return Vec::new(),
+        };
+        let mut names_added = false;
+        if let Some((norm, name)) = learned_name
+            && resolve_name(&self.contact_map, &norm) == norm
+        {
+            self.contact_map.insert(norm, name);
+            names_added = true;
+        }
+        let Some(gm) = self.gm.as_mut() else {
+            return Vec::new();
         };
         let mut changed = false;
         // A text from someone typing: they stopped.
@@ -1970,7 +1993,9 @@ impl Messages {
                 }
             }
             let mut out = Vec::new();
-            if changed && self.active == Some(primary) {
+            if names_added && let Some(open) = self.active {
+                out.push(Effect::ShowThread(open));
+            } else if changed && self.active == Some(primary) {
                 out.push(Effect::Redraw(primary));
             }
             if typing_changed {

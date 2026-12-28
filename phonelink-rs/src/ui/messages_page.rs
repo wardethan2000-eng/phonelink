@@ -2534,7 +2534,12 @@ impl MessagesPage {
         self.list.select_thread(conv.thread_id);
         let _t = super::perf::span("updating the open chat");
         let extras = i.m.is_gm().then(|| i.m.gm_extras(tid, &i.store));
-        self.thread.sync(conv, &|uid| i.m.route_of(uid), extras);
+        self.thread.sync(
+            conv,
+            &|uid| i.m.route_of(uid),
+            &|addr| crate::core::contacts::resolve_name(&i.m.contact_map, addr),
+            extras,
+        );
     }
 
     /// After a chat opens: its typing line and whether older messages wait.

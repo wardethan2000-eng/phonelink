@@ -147,6 +147,20 @@ button.settings-open { background-color: alpha(currentColor, 0.1); }
 /* Bubbles in em: they keep their shape when the text is zoomed. */
 .message-bubble-sent { padding: 0.45em 0.85em; border-radius: 1.15em 1.15em 0.3em 1.15em; }
 .message-bubble-received { padding: 0.45em 0.85em; border-radius: 1.15em 1.15em 1.15em 0.3em; }
+/* Group chat sender names above received bubbles: each person gets a stable
+   tint from the avatar palette, mixed with @view_fg_color for legible
+   contrast in both light and dark themes. */
+.message-sender { font-weight: 600; }
+.sender-hue-0 { color: mix(#5b5bd6, @view_fg_color, 0.35); }
+.sender-hue-1 { color: mix(#2f6fed, @view_fg_color, 0.35); }
+.sender-hue-2 { color: mix(#0d9488, @view_fg_color, 0.35); }
+.sender-hue-3 { color: mix(#16a34a, @view_fg_color, 0.35); }
+.sender-hue-4 { color: mix(#b45309, @view_fg_color, 0.35); }
+.sender-hue-5 { color: mix(#ea580c, @view_fg_color, 0.35); }
+.sender-hue-6 { color: mix(#dc2626, @view_fg_color, 0.35); }
+.sender-hue-7 { color: mix(#db2777, @view_fg_color, 0.35); }
+.sender-hue-8 { color: mix(#9333ea, @view_fg_color, 0.35); }
+.sender-hue-9 { color: mix(#0891b2, @view_fg_color, 0.35); }
 /* Message text can be drag-selected to copy, but never draws a typing caret. */
 label.message-zoomable { caret-color: transparent; -gtk-secondary-caret-color: transparent; }
 /* The calls button: a count of missed calls on the icon's corner; green

@@ -34,9 +34,13 @@ fn crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
-fn avatar_hue_class(key: &str) -> String {
+pub(super) fn contact_hue_index(key: &str) -> u32 {
     let key = if key.trim().is_empty() { "?".to_string() } else { key.trim().to_lowercase() };
-    format!("avatar-hue-{}", crc32(key.as_bytes()) % AVATAR_HUE_COUNT)
+    crc32(key.as_bytes()) % AVATAR_HUE_COUNT
+}
+
+fn avatar_hue_class(key: &str) -> String {
+    format!("avatar-hue-{}", contact_hue_index(key))
 }
 
 /// First letter, uppercased, as Python's `(name or phone or "?")[0].upper()`.
